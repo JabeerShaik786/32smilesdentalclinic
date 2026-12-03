@@ -268,12 +268,14 @@ interface MultiTreatmentRow {
   quantity: number | string;
   unitPrice: number | string;
   amount: number;
+  treatmentId?: string;
 }
 
 interface InvoiceItem {
   id: string;
   uuid?: string;
   patientId: string;
+  patientUuid?: string;
   patientName: string;
   doctor: string;
   treatment: string;
@@ -282,6 +284,7 @@ interface InvoiceItem {
     amount: number;
     quantity?: number;
     unitPrice?: number;
+    treatmentId?: string;
   }[];
   discount: number; // in percentage
   discountType?: "percentage" | "fixed";
@@ -290,10 +293,25 @@ interface InvoiceItem {
   subtotal: number;
   total: number;
   paidAmount: number;
+  paymentMethod?: string;
   status: "Paid" | "Partially Paid" | "Unpaid" | "Pending";
   paymentDate: string;
   paymentLogs: { method: string; amount: number; date: string }[];
 }
+
+const formatCurrencyINR = (val?: number | string | null): string => {
+  const num = Number(val);
+  const safeNum = Number.isFinite(num) ? num : 0;
+  return `₹${safeNum.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+
+const normalizeDbPaymentDate = (raw?: string | null): string | null => {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed;
+  const converted = formatUiDateToDb(trimmed);
+  return /^\d{4}-\d{2}-\d{2}/.test(converted) ? converted : null;
+};
 
 interface Doctor {
   id?: string;
@@ -1315,6 +1333,97 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const isReceptionist = userRole === "receptionist";
   const supabase = useMemo(() => createClient(), []);
 
+  const billingIdColumnRef = useRef<"receipt_id" | "invoice_id">("receipt_id");
+
+  const mapDbBillingRowToInvoiceItem = (b: any, patientsSource: Array<{ id?: string; patient_id?: string; uuid?: string; name?: string }>): InvoiceItem => {
+    const rawLogs = Array.isArray(b.payment_logs) ? b.payment_logs : [];
+    const metaEntry = rawLogs.find((entry: any) => entry && typeof entry === "object" && entry.__invoiceMeta);
+    const cleanLogs = rawLogs.filter((entry: any) => entry && typeof entry === "object" && !entry.__invoiceMeta);
+
+    const matchedPat = patientsSource.find(
+      (p: any) => (p.uuid && p.uuid === b.patient_id) || (p.id && p.id === b.patient_id)
+    );
+    const resolvedPatientId = matchedPat?.patient_id || matchedPat?.id || "";
+
+    return {
+      id: b.invoice_id || b.receipt_id || b.id,
+      uuid: b.id,
+      patientId: resolvedPatientId,
+      patientUuid: b.patient_id || undefined,
+      patientName: b.patient_name || matchedPat?.name || "",
+      doctor: b.doctor || metaEntry?.doctor || "",
+      treatment: b.treatment || "",
+      items: Array.isArray(b.items) ? b.items : [],
+      discount: Number(b.discount ?? metaEntry?.discount ?? 0) || 0,
+      discountType: b.discount_type || metaEntry?.discountType || undefined,
+      discountValue: b.discount_value !== undefined && b.discount_value !== null
+        ? Number(b.discount_value)
+        : metaEntry?.discountValue !== undefined
+        ? Number(metaEntry.discountValue)
+        : undefined,
+      tax: Number(b.tax ?? metaEntry?.tax ?? 0) || 0,
+      subtotal: Number(b.subtotal) || 0,
+      total: Number(b.total) || 0,
+      paidAmount: Number(b.paid_amount) || 0,
+      paymentMethod: b.payment_method || cleanLogs[0]?.method || undefined,
+      status: b.status || "Pending",
+      paymentDate: b.payment_date || "",
+      paymentLogs: cleanLogs
+    };
+  };
+
+  const buildBillingDbPayload = (inv: InvoiceItem, dbPatientUuid: string | null, idColumn: "receipt_id" | "invoice_id") => {
+    const cleanLogs = (inv.paymentLogs || []).filter((l: any) => l && !(l as any).__invoiceMeta);
+    const logsWithMeta: any[] = [
+      ...cleanLogs,
+      {
+        __invoiceMeta: true,
+        doctor: inv.doctor || "",
+        discount: inv.discount || 0,
+        discountType: inv.discountType || "percentage",
+        discountValue: inv.discountValue || 0,
+        tax: inv.tax || 0
+      }
+    ];
+
+    return {
+      [idColumn]: inv.id,
+      patient_id: dbPatientUuid,
+      patient_name: inv.patientName,
+      treatment: inv.treatment,
+      items: inv.items || [],
+      subtotal: Number(inv.subtotal) || 0,
+      total: Number(inv.total) || 0,
+      paid_amount: Number(inv.paidAmount) || 0,
+      payment_method: inv.paymentMethod || cleanLogs[cleanLogs.length - 1]?.method || "Cash",
+      payment_date: normalizeDbPaymentDate(inv.paymentDate),
+      status: inv.status,
+      payment_logs: logsWithMeta
+    };
+  };
+
+  const refreshBillingFromDb = async (patientsOverride?: Array<{ id?: string; patient_id?: string; uuid?: string; name?: string }>) => {
+    const { data: dbBilling, error: billErr } = await supabase
+      .from("billing")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (billErr) {
+      console.error("Failed to refresh billing from database:", billErr.message, billErr.code);
+      return { ok: false, error: billErr.message };
+    }
+
+    if (dbBilling) {
+      if (dbBilling.length > 0 && "invoice_id" in dbBilling[0] && !("receipt_id" in dbBilling[0])) {
+        billingIdColumnRef.current = "invoice_id";
+      }
+      const sourcePatients = patientsOverride || patients;
+      const mapped = dbBilling.map((b: any) => mapDbBillingRowToInvoiceItem(b, sourcePatients));
+      setInvoices(mapped);
+    }
+    return { ok: true };
+  };
+
   const seedMockPatients = async () => {
     const insertRows = DEFAULT_MOCK_PATIENTS.map(p => ({
       patient_id: p.id,
@@ -1395,27 +1504,15 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       .order("created_at", { ascending: false });
 
     if (billErr) {
+      console.error("Failed to load billing from database:", billErr.message, billErr.code);
       showToast("Error loading invoices from database.", "error");
     } else if (dbBilling) {
-      const mappedInvoices: InvoiceItem[] = dbBilling.map((b: any) => ({
-        id: b.invoice_id,
-        uuid: b.id,
-        patientId: dbPatients?.find((p: any) => p.id === b.patient_id)?.patient_id || "",
-        patientName: b.patient_name,
-        doctor: b.doctor || "",
-        treatment: b.treatment || "",
-        items: Array.isArray(b.items) ? b.items : [],
-        discount: Number(b.discount) || 0,
-        discountType: b.discount_type || undefined,
-        discountValue: Number(b.discount_value) || undefined,
-        tax: Number(b.tax) || 0,
-        subtotal: Number(b.subtotal) || 0,
-        total: Number(b.total) || 0,
-        paidAmount: Number(b.paid_amount) || 0,
-        status: b.status || "Pending",
-        paymentDate: b.payment_date || "",
-        paymentLogs: Array.isArray(b.payment_logs) ? b.payment_logs : []
-      }));
+      if (dbBilling.length > 0 && "invoice_id" in dbBilling[0] && !("receipt_id" in dbBilling[0])) {
+        billingIdColumnRef.current = "invoice_id";
+      }
+      const mappedInvoices: InvoiceItem[] = dbBilling.map((b: any) =>
+        mapDbBillingRowToInvoiceItem(b, dbPatients || [])
+      );
       setInvoices(mappedInvoices);
     }
 
@@ -1533,7 +1630,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           nextVisit: (t as any).next_visit ? convertToUiDate((t as any).next_visit) : "",
           prescription: "",
           tooth: t.tooth_number || undefined,
-          cost: t.cost !== null && t.cost !== undefined ? Number(t.cost) : undefined,
+          cost: t.cost !== null && t.cost !== undefined ? Number(t.cost) : 0,
           diagnosis: t.diagnosis || undefined,
           date: t.treatment_date ? convertToUiDate(t.treatment_date) : (t.created_at ? formatTimestampToKolkataUi(t.created_at) : undefined)
         };
@@ -1737,10 +1834,10 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     }
   };
 
-  const insertBillingRecord = async (newInvoice: InvoiceItem) => {
-    let dbPatientUuid = patients.find(p => p.id === newInvoice.patientId)?.uuid || null;
+  const insertBillingRecord = async (newInvoice: InvoiceItem): Promise<{ ok: boolean; invoice?: InvoiceItem; error?: string }> => {
+    let dbPatientUuid = newInvoice.patientUuid || patients.find(p => p.id === newInvoice.patientId)?.uuid || null;
 
-    if (!dbPatientUuid) {
+    if (!dbPatientUuid && newInvoice.patientId) {
       const { data: dbPat } = await supabase
         .from("patients")
         .select("id")
@@ -1751,34 +1848,50 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       }
     }
 
-    const { data: insertedBill, error } = await supabase
+    if (!dbPatientUuid) {
+      const msg = "Failed to resolve patient record in database for invoice.";
+      console.error(msg, { patientId: newInvoice.patientId });
+      return { ok: false, error: msg };
+    }
+
+    let idCol = billingIdColumnRef.current;
+    let payload = buildBillingDbPayload(newInvoice, dbPatientUuid, idCol);
+
+    let { data: insertedBill, error } = await supabase
       .from("billing")
-      .insert({
-        invoice_id: newInvoice.id,
-        patient_id: dbPatientUuid,
-        patient_name: newInvoice.patientName,
-        doctor: newInvoice.doctor,
-        treatment: newInvoice.treatment,
-        items: newInvoice.items,
-        discount: newInvoice.discount,
-        discount_type: newInvoice.discountType || null,
-        discount_value: newInvoice.discountValue || 0,
-        tax: newInvoice.tax,
-        subtotal: newInvoice.subtotal,
-        total: newInvoice.total,
-        paid_amount: newInvoice.paidAmount,
-        status: newInvoice.status,
-        payment_date: newInvoice.paymentDate || null,
-        payment_logs: newInvoice.paymentLogs
-      })
+      .insert(payload)
       .select()
       .single();
 
-    if (error || !insertedBill) {
-      showToast("Failed to save invoice to billing database.", "error");
-    } else {
-      setInvoices(prev => prev.map(inv => inv.id === newInvoice.id ? { ...inv, uuid: insertedBill.id } : inv));
+    if (error && error.code === "PGRST204") {
+      const errMsg = error.message || "";
+      if (errMsg.includes("receipt_id") && idCol !== "invoice_id") {
+        idCol = "invoice_id";
+        billingIdColumnRef.current = "invoice_id";
+        payload = buildBillingDbPayload(newInvoice, dbPatientUuid, idCol);
+        const retry = await supabase.from("billing").insert(payload).select().single();
+        insertedBill = retry.data;
+        error = retry.error;
+      } else if (errMsg.includes("invoice_id") && idCol !== "receipt_id") {
+        idCol = "receipt_id";
+        billingIdColumnRef.current = "receipt_id";
+        payload = buildBillingDbPayload(newInvoice, dbPatientUuid, idCol);
+        const retry = await supabase.from("billing").insert(payload).select().single();
+        insertedBill = retry.data;
+        error = retry.error;
+      }
     }
+
+    if (error || !insertedBill) {
+      console.error("Failed to save invoice to billing database:", error?.message, error?.code, error?.details);
+      return {
+        ok: false,
+        error: error?.message || "Failed to save invoice to billing database."
+      };
+    }
+
+    const mappedInserted = mapDbBillingRowToInvoiceItem(insertedBill, patients);
+    return { ok: true, invoice: mappedInserted };
   };
 
   useEffect(() => {
@@ -2162,19 +2275,30 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     }
 
     const patRecord = patients.find(p => p.name === editInvoicePatientName || p.id === editInvoicePatientName);
-    const dbPatId = patRecord ? (patRecord.uuid || patRecord.id) : undefined;
+    const dbPatId = patRecord ? patRecord.uuid : editingInvoice.patientUuid;
+
+    const cleanLogs = (editingInvoice.paymentLogs || []).filter((l: any) => l && !(l as any).__invoiceMeta);
+    const logsWithMeta: any[] = [
+      ...cleanLogs,
+      {
+        __invoiceMeta: true,
+        doctor: editInvoiceDoctor.trim(),
+        discount: updatedDiscount,
+        discountType: editingInvoice.discountType || "percentage",
+        discountValue: updatedDiscount,
+        tax: updatedTax
+      }
+    ];
 
     const updateFields: any = {
       patient_name: editInvoicePatientName.trim(),
-      doctor: editInvoiceDoctor.trim(),
       treatment: editInvoiceTreatment.trim(),
       subtotal: updatedSubtotal,
-      discount: updatedDiscount,
-      tax: updatedTax,
       total: finalTotal,
       paid_amount: finalPaid,
       status: finalStatus,
-      payment_date: editInvoicePaymentDate.trim()
+      payment_date: normalizeDbPaymentDate(editInvoicePaymentDate),
+      payment_logs: logsWithMeta
     };
 
     if (dbPatId) {
@@ -2186,37 +2310,23 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     if (invoiceUuid) {
       query = query.eq("id", invoiceUuid);
     } else {
-      query = query.eq("invoice_id", invoiceId);
+      query = query.eq(billingIdColumnRef.current, invoiceId);
     }
 
     const { data: updatedDb, error: updateErr } = await query.select().single();
 
     setSavingInvoice(false);
 
-    if (updateErr) {
-      console.error("Failed to update billing record in database:", updateErr.message, updateErr.code);
-      showToast("Failed to update billing record in database.", "error");
+    if (updateErr || !updatedDb) {
+      console.error("Failed to update billing record in database:", updateErr?.message, updateErr?.code);
+      showToast(updateErr?.message || "Failed to update billing record in database.", "error");
       return;
     }
 
-    setInvoices(prev => prev.map(inv => {
-      if ((invoiceUuid && inv.uuid === invoiceUuid) || inv.id === invoiceId) {
-        return {
-          ...inv,
-          patientName: updatedDb?.patient_name || editInvoicePatientName.trim(),
-          doctor: updatedDb?.doctor || editInvoiceDoctor.trim(),
-          treatment: updatedDb?.treatment || editInvoiceTreatment.trim(),
-          subtotal: updatedDb?.subtotal !== undefined ? Number(updatedDb.subtotal) : updatedSubtotal,
-          discount: updatedDb?.discount !== undefined ? Number(updatedDb.discount) : updatedDiscount,
-          tax: updatedDb?.tax !== undefined ? Number(updatedDb.tax) : updatedTax,
-          total: updatedDb?.total !== undefined ? Number(updatedDb.total) : finalTotal,
-          paidAmount: updatedDb?.paid_amount !== undefined ? Number(updatedDb.paid_amount) : finalPaid,
-          status: updatedDb?.status || finalStatus,
-          paymentDate: updatedDb?.payment_date || editInvoicePaymentDate.trim()
-        };
-      }
-      return inv;
-    }));
+    const mappedUpdated = mapDbBillingRowToInvoiceItem(updatedDb, patients);
+    setInvoices(prev => prev.map(inv =>
+      ((invoiceUuid && inv.uuid === invoiceUuid) || inv.id === invoiceId) ? mappedUpdated : inv
+    ));
 
     setEditingInvoice(null);
     showToast(`Billing record ${invoiceId} updated successfully.`, "success");
@@ -2868,6 +2978,18 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [newTrStatus, setNewTrStatus] = useState<"Planned" | "In Progress" | "Completed">("Planned");
   const [newTrApptLink, setNewTrApptLink] = useState("");
 
+  // Edit Treatment Modal state (for Patients -> Treatment List)
+  const [editingPatientTreatment, setEditingPatientTreatment] = useState<TreatmentItem | null>(null);
+  const [editTrName, setEditTrName] = useState("");
+  const [editTrTooth, setEditTrTooth] = useState("");
+  const [editTrDoctor, setEditTrDoctor] = useState("");
+  const [editTrCost, setEditTrCost] = useState("");
+  const [editTrStatus, setEditTrStatus] = useState<"Planned" | "In Progress" | "Completed">("Planned");
+  const [editTrDate, setEditTrDate] = useState("");
+  const [editTrDiagnosis, setEditTrDiagnosis] = useState("");
+  const [editTrNotes, setEditTrNotes] = useState("");
+  const [isSavingEditTreatment, setIsSavingEditTreatment] = useState(false);
+
   // --- APPOINTMENTS FORM STATES ---
   const [showAddApptForm, setShowAddApptForm] = useState(false);
   const [patApptDoctor, setPatApptDoctor] = useState("");
@@ -2933,9 +3055,16 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [invPaid, setInvPaid] = useState("0");
 
   // Multi-treatment invoice states (Matching Sameeksha Workflow)
-  const getNextInvoiceId = () => {
-    const num = (invoices?.length || 0) + 101;
-    return `INV-${num}`;
+  const getNextInvoiceId = (sourceInvoices: InvoiceItem[] = invoices) => {
+    let maxNum = 100;
+    for (const inv of sourceInvoices || []) {
+      const m = String(inv.id || "").match(/^INV-(\d+)$/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    return `INV-${maxNum + 1}`;
   };
 
   const [invoiceCustomId, setInvoiceCustomId] = useState("");
@@ -2952,6 +3081,16 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   // Global Create Invoice Modal (from Billing module)
   const [isGlobalCreateInvoiceModalOpen, setIsGlobalCreateInvoiceModalOpen] = useState(false);
   const [globalInvoicePatientId, setGlobalInvoicePatientId] = useState("");
+
+  const getSavedTreatmentsForPatient = (pat?: Patient | null) => {
+    if (!pat) return [];
+    return treatments.filter(
+      t =>
+        (t.patientId && pat.uuid && t.patientId === pat.uuid) ||
+        (t.patientId && t.patientId === pat.id) ||
+        (t.patient && pat.name && t.patient.trim().toLowerCase() === pat.name.trim().toLowerCase())
+    );
+  };
 
   const handleAddTreatmentRow = () => {
     setInvoiceTreatmentRows(prev => [
@@ -2984,16 +3123,70 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       prev.map(row => {
         if (row.id !== rowId) return row;
         const updated = { ...row, [field]: val };
-        const q = Number(field === "quantity" ? val : row.quantity) || 1;
-        const p = Number(field === "unitPrice" ? val : row.unitPrice) || 0;
+        const q = Math.max(1, Number(field === "quantity" ? val : row.quantity) || 1);
+        const p = Math.max(0, Number(field === "unitPrice" ? val : row.unitPrice) || 0);
         updated.amount = q * p;
         return updated;
       })
     );
   };
 
-  const resetMultiTreatmentForm = () => {
-    setInvoiceCustomId(getNextInvoiceId());
+  const handleSelectInvoiceTreatmentOption = (
+    rowId: string,
+    selectedVal: string,
+    targetPat?: Patient | null
+  ) => {
+    const savedList = getSavedTreatmentsForPatient(targetPat);
+    if (selectedVal.startsWith("__tr__")) {
+      const trId = selectedVal.slice(6);
+      const matchedTr = savedList.find(t => t.id === trId);
+      if (matchedTr) {
+        const desc = `${matchedTr.name}${matchedTr.tooth ? ` (Tooth #${matchedTr.tooth})` : ""}`;
+        const savedCost = Number(matchedTr.cost ?? 0);
+        setInvoiceTreatmentRows(prev =>
+          prev.map(row => {
+            if (row.id !== rowId) return row;
+            const q = Math.max(1, Number(row.quantity) || 1);
+            return {
+              ...row,
+              description: desc,
+              treatmentId: matchedTr.id,
+              unitPrice: String(savedCost),
+              amount: q * savedCost
+            };
+          })
+        );
+        return;
+      }
+    }
+
+    // Catalogue option selected — prefill default unitPrice from matching saved treatment if available
+    const normalizedSel = selectedVal.replace(" - ", " — ").trim().toLowerCase();
+    const matchingSaved = savedList.find(t => {
+      const tName = (t.name || "").trim().toLowerCase();
+      return tName === normalizedSel || tName === selectedVal.trim().toLowerCase();
+    });
+
+    setInvoiceTreatmentRows(prev =>
+      prev.map(row => {
+        if (row.id !== rowId) return row;
+        const q = Math.max(1, Number(row.quantity) || 1);
+        const shouldPrefill = matchingSaved && (matchingSaved.cost !== undefined && matchingSaved.cost !== null);
+        const unitPrice = shouldPrefill ? String(Number(matchingSaved!.cost)) : row.unitPrice;
+        const p = Math.max(0, Number(unitPrice) || 0);
+        return {
+          ...row,
+          description: selectedVal,
+          treatmentId: matchingSaved?.id,
+          unitPrice,
+          amount: q * p
+        };
+      })
+    );
+  };
+
+  const resetMultiTreatmentForm = (nextInvList?: InvoiceItem[]) => {
+    setInvoiceCustomId(nextInvList ? getNextInvoiceId(nextInvList) : "");
     setInvoiceTreatmentRows([
       { id: `row_${Date.now()}`, description: "", quantity: 1, unitPrice: "", amount: 0 }
     ]);
@@ -3005,13 +3198,14 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
 
   const calculateInvoiceFormValues = () => {
     const subtotal = invoiceTreatmentRows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
-    const discVal = Number(invoiceDiscountValue) || 0;
-    const discountAmount =
+    const rawDiscVal = Math.max(0, Number(invoiceDiscountValue) || 0);
+    const rawDiscountAmount =
       invoiceDiscountType === "percentage"
-        ? (subtotal * discVal) / 100
-        : discVal;
+        ? (subtotal * Math.min(100, rawDiscVal)) / 100
+        : rawDiscVal;
+    const discountAmount = Math.min(subtotal, Math.max(0, rawDiscountAmount));
     const totalPayable = Math.max(0, subtotal - discountAmount);
-    const paid = Number(invoicePaidAmount) || 0;
+    const paid = Math.max(0, Number(invoicePaidAmount) || 0);
     const balanceDue = Math.max(0, totalPayable - paid);
 
     return {
@@ -3444,30 +3638,31 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    // Save Treatment Advised directly to Treatments module data source
+    // Save Treatment Advised notes without overwriting existing specific treatment procedure names
     const patTreatments = treatments.filter(t => t.patient === fullName || t.patient === oldPatientItem?.name);
-    if (patTreatments.length > 0) {
+    if (patTreatments.length > 0 && editTreatmentAdvised.trim()) {
       const primaryTreat = patTreatments[0];
       const { error: treatUpdateErr } = await supabase
         .from("treatments")
         .update({
-          notes: editTreatmentAdvised.trim(),
-          name: editTreatmentAdvised.trim().split("\n")[0]?.replace(/^[•\-\*\s]+/, "").split("—")[0]?.trim() || primaryTreat.name
+          notes: editTreatmentAdvised.trim()
         })
         .eq("id", primaryTreat.id);
 
       if (!treatUpdateErr) {
         setTreatments(prev => prev.map(tr => tr.id === primaryTreat.id ? {
           ...tr,
-          notes: editTreatmentAdvised.trim(),
-          name: editTreatmentAdvised.trim().split("\n")[0]?.replace(/^[•\-\*\s]+/, "").split("—")[0]?.trim() || tr.name
+          notes: editTreatmentAdvised.trim()
         } : tr));
       }
     } else if (editTreatmentAdvised.trim()) {
+      const parsedAdvised = parseTreatmentEntry(editTreatmentAdvised.trim().split("\n")[0]?.replace(/^[•\-\*\s]+/, "") || "", treatmentCategories);
       const dbInsertRow = {
         patient_id: oldPatientItem?.uuid || selectedPatientId,
         name: editTreatmentAdvised.trim().split("\n")[0]?.replace(/^[•\-\*\s]+/, "").split("—")[0]?.trim() || "Consultation & Treatment Plan",
+        category: parsedAdvised.category || null,
         stage: "Planned",
+        cost: 0,
         notes: editTreatmentAdvised.trim()
       };
       const { data: insertedTreat, error: treatInsErr } = await supabase
@@ -3479,6 +3674,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       if (insertedTreat && !treatInsErr) {
         const newTreatObj: TreatmentItem = {
           id: insertedTreat.id,
+          patientId: insertedTreat.patient_id,
           name: insertedTreat.name,
           patient: fullName,
           doctor: editPreferredDentist || doctors[0]?.name || "",
@@ -3486,6 +3682,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           notes: editTreatmentAdvised.trim(),
           nextVisit: "",
           prescription: "",
+          cost: Number(insertedTreat.cost ?? 0),
           date: getTodayKolkataDbDate()
         };
         setTreatments(prev => [...prev, newTreatObj]);
@@ -3980,10 +4177,12 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const doctorObj = doctors.find(d => d.name === doctorName);
     const doctorUuid = doctorObj?.id || null;
 
+    const parsedNewTr = parseTreatmentEntry(newTrName.trim(), treatmentCategories);
     const dbInsertRow = {
       patient_id: patientUuid,
       doctor_id: doctorUuid,
       name: newTrName.trim(),
+      category: parsedNewTr.category || null,
       stage: newTrStatus,
       tooth_number: toothNum || null,
       cost: costAmt,
@@ -4004,8 +4203,13 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
+    const savedCost = insertedTreatment.cost !== null && insertedTreatment.cost !== undefined
+      ? Number(insertedTreatment.cost)
+      : costAmt;
+
     const newTreatment: TreatmentItem = {
       id: insertedTreatment.id,
+      patientId: insertedTreatment.patient_id || patientUuid,
       name: insertedTreatment.name,
       patient: patientItem.name,
       doctor: doctorName,
@@ -4014,36 +4218,41 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       nextVisit: "",
       prescription: "",
       tooth: insertedTreatment.tooth_number || undefined,
-      cost: Number(insertedTreatment.cost) || 0,
+      cost: savedCost,
       diagnosis: insertedTreatment.diagnosis || undefined,
       date: convertToUiDate(insertedTreatment.treatment_date)
     };
 
-    setTreatments(prev => [...prev, newTreatment]);
+    setTreatments(prev => [newTreatment, ...prev]);
 
-    if (newTrStatus === "Completed") {
-      const newInvId = `INV-${Date.now().toString().slice(-4)}`;
+    if (newTrStatus === "Completed" && costAmt > 0) {
+      const newInvId = getNextInvoiceId();
       const subtotal = costAmt;
       const total = subtotal;
 
       const newInvoice: InvoiceItem = {
         id: newInvId,
         patientId: patientItem.id,
+        patientUuid: patientUuid,
         patientName: patientItem.name,
         doctor: newTrDoctor || (doctors[0]?.name || ""),
         treatment: newTrName.trim(),
-        items: [{ description: `${newTrName.trim()}${toothNum ? ' on Tooth #' + toothNum : ''}`, amount: costAmt }],
+        items: [{ description: `${newTrName.trim()}${toothNum ? ' on Tooth #' + toothNum : ''}`, quantity: 1, unitPrice: costAmt, amount: costAmt, treatmentId: insertedTreatment.id }],
         discount: 0,
         tax: 0,
         subtotal,
         total,
         paidAmount: 0,
         status: "Pending",
-        paymentDate: "",
+        paymentDate: getTodayKolkataDbDate(),
         paymentLogs: []
       };
-      setInvoices(prev => [...prev, newInvoice]);
-      await insertBillingRecord(newInvoice);
+      const billSave = await insertBillingRecord(newInvoice);
+      if (billSave.ok && billSave.invoice) {
+        setInvoices(prev => [billSave.invoice!, ...prev]);
+      } else {
+        showToast(billSave.error || "Treatment saved, but failed to auto-generate invoice.", "error");
+      }
     }
 
     setActivities(prev => [{
@@ -4719,26 +4928,33 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const total = subtotal;
     const pending = Math.max(0, total - paid);
 
-    const newInvId = `INV-${Date.now().toString().slice(-4)}`;
+    const newInvId = getNextInvoiceId();
     const newInvoice: InvoiceItem = {
       id: newInvId,
       patientId: patientItem.id,
+      patientUuid: patientItem.uuid,
       patientName: patientItem.name,
       doctor: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
       treatment: invProcedure.trim(),
-      items: [{ description: invProcedure.trim(), amount: amt }],
+      items: [{ description: invProcedure.trim(), quantity: 1, unitPrice: amt, amount: amt }],
       discount: disc,
       tax: 0,
       subtotal,
       total,
       paidAmount: paid,
+      paymentMethod: invMode,
       status: pending === 0 ? "Paid" : paid > 0 ? "Partially Paid" : "Pending",
-      paymentDate: paid > 0 ? getTodayKolkataDbDate() : "",
+      paymentDate: getTodayKolkataDbDate(),
       paymentLogs: paid > 0 ? [{ method: invMode, amount: paid, date: getTodayKolkataDbDate() }] : []
     };
 
-    setInvoices(prev => [...prev, newInvoice]);
-    await insertBillingRecord(newInvoice);
+    const saveRes = await insertBillingRecord(newInvoice);
+    if (!saveRes.ok || !saveRes.invoice) {
+      showToast(saveRes.error || "Failed to save invoice to billing database.", "error");
+      return;
+    }
+
+    setInvoices(prev => [saveRes.invoice!, ...prev]);
 
     setActivities(prev => [{
       id: `act-${Date.now()}`,
@@ -4758,6 +4974,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
 
   const handleSaveMultiTreatmentInvoice = async (e?: React.FormEvent, targetPatientId?: string) => {
     if (e) e.preventDefault();
+    if (isSavingMultiInvoice) return;
+
     const pid = targetPatientId || selectedPatientId || globalInvoicePatientId;
     const patientItem = patients.find(p => p.id === pid);
 
@@ -4772,79 +4990,106 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
+    const hasInvalidRow = validRows.some(r => (Number(r.quantity) || 0) <= 0 || (Number(r.unitPrice) || 0) < 0);
+    if (hasInvalidRow) {
+      showToast("Please enter valid quantities and non-negative unit prices.", "error");
+      return;
+    }
+
     const invId = (invoiceCustomId && invoiceCustomId.trim().length > 0) ? invoiceCustomId.trim() : getNextInvoiceId();
     const { subtotal, discountAmount, totalPayable, paid, balanceDue } = calculateInvoiceFormValues();
 
     setIsSavingMultiInvoice(true);
 
-    const status: "Paid" | "Partially Paid" | "Pending" =
-      balanceDue === 0 && totalPayable > 0 && paid >= totalPayable
-        ? "Paid"
-        : paid > 0
-        ? "Partially Paid"
-        : "Pending";
+    try {
+      const status: "Paid" | "Partially Paid" | "Pending" =
+        totalPayable > 0 && paid >= totalPayable
+          ? "Paid"
+          : paid > 0
+          ? "Partially Paid"
+          : "Pending";
 
-    const treatmentSummary = validRows.map(r => r.description.trim()).join(", ");
-    const itemsFormatted = validRows.map(r => {
-      const q = Number(r.quantity) || 1;
-      const up = Number(r.unitPrice) || ((Number(r.amount) || 0) / q);
-      const amt = Number(r.amount) || (q * up);
-      return {
-        description: r.description.trim(),
-        quantity: q,
-        unitPrice: up,
-        amount: amt,
+      const treatmentSummary = validRows.map(r => r.description.trim()).join(", ");
+      const itemsFormatted = validRows.map(r => {
+        const q = Math.max(1, Number(r.quantity) || 1);
+        const up = Math.max(0, Number(r.unitPrice) || ((Number(r.amount) || 0) / q));
+        const amt = Math.max(0, Number(r.amount) || (q * up));
+        return {
+          description: r.description.trim(),
+          quantity: q,
+          unitPrice: up,
+          amount: amt,
+          ...(r.treatmentId ? { treatmentId: r.treatmentId } : {})
+        };
+      });
+
+      const dbDateToday = getTodayKolkataDbDate();
+      const newInvoice: InvoiceItem = {
+        id: invId,
+        patientId: patientItem.id,
+        patientUuid: patientItem.uuid,
+        patientName: patientItem.name,
+        doctor: invoiceDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
+        treatment: treatmentSummary,
+        items: itemsFormatted,
+        discount: invoiceDiscountType === "percentage" ? (Number(invoiceDiscountValue) || 0) : Math.round((discountAmount / (subtotal || 1)) * 100),
+        discountType: invoiceDiscountType,
+        discountValue: Number(invoiceDiscountValue) || 0,
+        tax: 0,
+        subtotal,
+        total: totalPayable,
+        paidAmount: paid,
+        paymentMethod: invoicePaymentMode,
+        status,
+        paymentDate: dbDateToday,
+        paymentLogs: paid > 0 ? [{ method: invoicePaymentMode, amount: paid, date: dbDateToday }] : []
       };
-    });
 
-    const newInvoice: InvoiceItem = {
-      id: invId,
-      patientId: patientItem.id,
-      patientName: patientItem.name,
-      doctor: invoiceDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-      treatment: treatmentSummary,
-      items: itemsFormatted,
-      discount: invoiceDiscountType === "percentage" ? (Number(invoiceDiscountValue) || 0) : Math.round((discountAmount / (subtotal || 1)) * 100),
-      discountType: invoiceDiscountType,
-      discountValue: Number(invoiceDiscountValue) || 0,
-      tax: 0,
-      subtotal,
-      total: totalPayable,
-      paidAmount: paid,
-      status,
-      paymentDate: paid > 0 ? getTodayKolkataDbDate() : "",
-      paymentLogs: paid > 0 ? [{ method: invoicePaymentMode, amount: paid, date: getTodayKolkataDbDate() }] : []
-    };
+      const saveResult = await insertBillingRecord(newInvoice);
+      if (!saveResult.ok || !saveResult.invoice) {
+        showToast(saveResult.error || "Failed to save invoice to database.", "error");
+        return;
+      }
 
-    setInvoices(prev => [newInvoice, ...prev.filter(i => i.id !== newInvoice.id)]);
-    await insertBillingRecord(newInvoice);
+      const savedInvoice = saveResult.invoice;
+      const nextInvoices = [savedInvoice, ...invoices.filter(i => i.uuid ? i.uuid !== savedInvoice.uuid : i.id !== savedInvoice.id)];
+      setInvoices(nextInvoices);
+      await refreshBillingFromDb();
 
-    if (balanceDue === 0) {
-      await supabase
+      // Recalculate patient pending balance across saved invoices
+      const patPending = nextInvoices
+        .filter(i => i.patientId === patientItem.id || (i.patientUuid && patientItem.uuid && i.patientUuid === patientItem.uuid))
+        .reduce((sum, i) => sum + Math.max(0, i.total - i.paidAmount), 0);
+      const formattedBal = patPending > 0 ? `₹${patPending.toLocaleString("en-IN")}` : "₹0";
+
+      const { error: balErr } = await supabase
         .from("patients")
-        .update({ balance: "₹0" })
+        .update({ balance: formattedBal })
         .eq("patient_id", patientItem.id);
-      setPatients(prev => prev.map(p => p.id === patientItem.id ? { ...p, balance: "₹0" } : p));
+      if (!balErr) {
+        setPatients(prev => prev.map(p => p.id === patientItem.id ? { ...p, balance: formattedBal } : p));
+      }
+
+      setActivities(prev => [{
+        id: `act-${Date.now()}`,
+        type: "Billing",
+        msg: `Invoice ${invId} generated for ${patientItem.name} (₹${totalPayable.toLocaleString()}).`,
+        time: "Just now"
+      }, ...prev]);
+
+      showToast(`Invoice ${invId} saved & generated successfully!`, "success");
+
+      // Close global creation modal if open
+      setIsGlobalCreateInvoiceModalOpen(false);
+
+      // Open Official Letterhead Preview Modal
+      setLastGeneratedReceipt(savedInvoice);
+
+      // Reset multi treatment form for next invoice
+      resetMultiTreatmentForm(nextInvoices);
+    } finally {
+      setIsSavingMultiInvoice(false);
     }
-
-    setActivities(prev => [{
-      id: `act-${Date.now()}`,
-      type: "Billing",
-      msg: `Invoice ${invId} generated for ${patientItem.name} (₹${totalPayable.toLocaleString()}).`,
-      time: "Just now"
-    }, ...prev]);
-
-    setIsSavingMultiInvoice(false);
-    showToast(`Invoice ${invId} saved & generated successfully!`, "success");
-
-    // Close global creation modal if open
-    setIsGlobalCreateInvoiceModalOpen(false);
-
-    // Open Official Letterhead Preview Modal
-    setLastGeneratedReceipt(newInvoice);
-
-    // Reset multi treatment form for next invoice
-    resetMultiTreatmentForm();
   };
 
   // --- REAL PATIENT FILES UPLOAD, PREVIEW, DOWNLOAD & DELETE HANDLERS ---
@@ -6171,6 +6416,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       } else if (insertedTreatment) {
         const newTreatmentLog: TreatmentItem = {
           id: insertedTreatment.id,
+          patientId: insertedTreatment.patient_id || consultPatientUuid,
           name: insertedTreatment.name,
           patient: appt.patientName,
           doctor: appt.doctor,
@@ -6179,7 +6425,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           nextVisit: "",
           prescription: consultPrescription || "None",
           tooth: insertedTreatment.tooth_number || undefined,
-          cost: Number(insertedTreatment.cost) || undefined
+          cost: insertedTreatment.cost !== null && insertedTreatment.cost !== undefined ? Number(insertedTreatment.cost) : 0
         };
         setTreatments(prev => [newTreatmentLog, ...prev]);
       }
@@ -6215,10 +6461,10 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     );
 
     // Auto-generate invoice
-    const invoiceNum = `INV-${1000 + invoices.length + 1}`;
-    const invoiceItems = [{ description: `${appt.treatment} Fee`, amount: treatmentCost }];
+    const invoiceNum = getNextInvoiceId();
+    const invoiceItems = [{ description: `${appt.treatment} Fee`, quantity: 1, unitPrice: treatmentCost, amount: treatmentCost }];
     if (consultPrescription) {
-      invoiceItems.push({ description: "Prescribed Medications", amount: medicineCost });
+      invoiceItems.push({ description: "Prescribed Medications", quantity: 1, unitPrice: medicineCost, amount: medicineCost });
     }
 
     const sub = invoiceItems.reduce((acc, item) => acc + item.amount, 0);
@@ -6227,6 +6473,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const newInvoice: InvoiceItem = {
       id: invoiceNum,
       patientId: appt.patientId,
+      patientUuid: consultPatientUuid || undefined,
       patientName: appt.patientName,
       doctor: appt.doctor,
       treatment: appt.treatment,
@@ -6237,13 +6484,17 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       total: tot,
       paidAmount: 0,
       status: "Pending",
-      paymentDate: dynamicTodayUiDate,
+      paymentDate: getTodayKolkataDbDate(),
       paymentLogs: []
     };
 
-    setInvoices(prev => [newInvoice, ...prev]);
-    await insertBillingRecord(newInvoice);
-    pushActivity("Treatment", `Consultation completed for ${appt.patientName}. Invoice ${invoiceNum} generated.`);
+    const billRes = await insertBillingRecord(newInvoice);
+    if (billRes.ok && billRes.invoice) {
+      setInvoices(prev => [billRes.invoice!, ...prev]);
+      pushActivity("Treatment", `Consultation completed for ${appt.patientName}. Invoice ${invoiceNum} generated.`);
+    } else {
+      showToast(billRes.error || "Consultation saved, but failed to create invoice record.", "error");
+    }
 
     // Reset workspace and redirect receptionist to Billing module
     setActiveConsultationApptId(null);
@@ -6260,7 +6511,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const finalInvoiceTotal = calculateInvoiceTotal();
 
     const paymentLogs = [...selectedInvoiceForPayment.paymentLogs];
-    const logDate = dynamicTodayUiDate;
+    const logDate = getTodayKolkataDbDate();
     if (paymentCollectAmt > 0) {
       paymentLogs.push({ method: paymentMethod, amount: paymentCollectAmt, date: logDate });
     }
@@ -6277,62 +6528,68 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const calculatedSubtotal = calculateInvoiceSubtotal();
     const calculatedDiscountPct = calculatedSubtotal > 0 ? Math.round((calculatedDiscountAmt / calculatedSubtotal) * 100) : 0;
 
-    // Write update to Supabase
-    const { error: billErr } = await supabase
+    const updatedLogsWithMeta: any[] = [
+      ...paymentLogs.filter((l: any) => l && !l.__invoiceMeta),
+      {
+        __invoiceMeta: true,
+        doctor: selectedInvoiceForPayment.doctor || "",
+        discount: calculatedDiscountPct,
+        discountType: payDiscountType || "percentage",
+        discountValue: payDiscountValue || 0,
+        tax: selectedInvoiceForPayment.tax || 0
+      }
+    ];
+
+    // Write update to Supabase using verified public.billing columns
+    let billUpdateQuery = supabase
       .from("billing")
       .update({
         items: [...selectedInvoiceForPayment.items, ...payCustomItems],
-        discount: calculatedDiscountPct,
-        discount_type: payDiscountType || null,
-        discount_value: payDiscountValue || 0,
         subtotal: calculatedSubtotal,
         total: finalInvoiceTotal,
         paid_amount: totalPaidAmount,
+        payment_method: paymentMethod,
         status: finalStatus,
-        payment_logs: paymentLogs,
-        payment_date: logDate
-      })
-      .eq("invoice_id", selectedInvoiceForPayment.id);
+        payment_logs: updatedLogsWithMeta,
+        payment_date: normalizeDbPaymentDate(logDate)
+      });
 
-    if (billErr) {
-      showToast("Failed to update billing details in database.", "error");
+    if (selectedInvoiceForPayment.uuid) {
+      billUpdateQuery = billUpdateQuery.eq("id", selectedInvoiceForPayment.uuid);
+    } else {
+      billUpdateQuery = billUpdateQuery.eq(billingIdColumnRef.current, selectedInvoiceForPayment.id);
+    }
+
+    const { data: updatedBillRow, error: billErr } = await billUpdateQuery.select().single();
+
+    if (billErr || !updatedBillRow) {
+      console.error("Failed to update billing details in database:", billErr?.message, billErr?.code);
+      showToast(billErr?.message || "Failed to update billing details in database.", "error");
       return;
     }
 
+    const syncedUpdatedInvoice = mapDbBillingRowToInvoiceItem(updatedBillRow, patients);
+
     // Apply balance update to patient directory record
     const remainingBalance = Math.max(0, finalInvoiceTotal - totalPaidAmount);
-    const { error: patErr } = await supabase
+    await supabase
       .from("patients")
-      .update({ balance: remainingBalance > 0 ? `₹${remainingBalance.toLocaleString()}` : "₹0" })
+      .update({ balance: remainingBalance > 0 ? `₹${remainingBalance.toLocaleString("en-IN")}` : "₹0" })
       .eq("patient_id", selectedInvoiceForPayment.patientId);
 
     // Update in invoices state
     setInvoices(prev =>
-      prev.map(inv => {
-        if (inv.id === selectedInvoiceForPayment.id) {
-          return {
-            ...inv,
-            items: [...inv.items, ...payCustomItems],
-            discount: calculatedDiscountPct,
-            discountType: payDiscountType,
-            discountValue: payDiscountValue,
-            tax: 0,
-            subtotal: calculatedSubtotal,
-            total: finalInvoiceTotal,
-            paidAmount: totalPaidAmount,
-            status: finalStatus,
-            paymentLogs: paymentLogs,
-            paymentDate: logDate
-          };
-        }
-        return inv;
-      })
+      prev.map(inv =>
+        (selectedInvoiceForPayment.uuid && inv.uuid === selectedInvoiceForPayment.uuid) || inv.id === selectedInvoiceForPayment.id
+          ? syncedUpdatedInvoice
+          : inv
+      )
     );
 
     setPatients(prev =>
       prev.map(p => {
         if (p.id === selectedInvoiceForPayment.patientId) {
-          return { ...p, balance: remainingBalance > 0 ? `₹${remainingBalance.toLocaleString()}` : "₹0" };
+          return { ...p, balance: remainingBalance > 0 ? `₹${remainingBalance.toLocaleString("en-IN")}` : "₹0" };
         }
         return p;
       })
@@ -6340,23 +6597,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
 
     pushActivity("Payment", `Collected ₹${collectedTotal.toLocaleString()} for Invoice ${selectedInvoiceForPayment.id}.`);
 
-    // Launch Receipt dialog overlay
-    const receiptSnapshot: InvoiceItem = {
-      ...selectedInvoiceForPayment,
-      items: [...selectedInvoiceForPayment.items, ...payCustomItems],
-      discount: calculatedDiscountPct,
-      discountType: payDiscountType,
-      discountValue: payDiscountValue,
-      tax: 0,
-      subtotal: calculatedSubtotal,
-      total: finalInvoiceTotal,
-      paidAmount: totalPaidAmount,
-      status: finalStatus,
-      paymentLogs: paymentLogs,
-      paymentDate: logDate
-    };
-
-    setLastGeneratedReceipt(receiptSnapshot);
+    setLastGeneratedReceipt(syncedUpdatedInvoice);
     setSelectedInvoiceForPayment(null);
   };
 
@@ -6967,9 +7208,9 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       pushActivity("Treatment", `Procedure completed for ${app.patientName} for ${app.treatment}.`);
 
       // Auto-generate invoice
-      const invoiceNum = `INV-${1000 + invoices.length + 1}`;
+      const invoiceNum = getNextInvoiceId();
       const treatmentCost = 0;
-      const invoiceItems = [{ description: `${app.treatment} Fee`, amount: treatmentCost }];
+      const invoiceItems = [{ description: `${app.treatment} Fee`, quantity: 1, unitPrice: treatmentCost, amount: treatmentCost }];
       const sub = treatmentCost;
       const tot = sub;
 
@@ -6986,13 +7227,15 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         total: tot,
         paidAmount: 0,
         status: "Pending",
-        paymentDate: dynamicTodayUiDate,
+        paymentDate: getTodayKolkataDbDate(),
         paymentLogs: []
       };
 
-      setInvoices(prev => [newInvoice, ...prev]);
-      await insertBillingRecord(newInvoice);
-      pushActivity("Billing", `Invoice ${invoiceNum} generated for ${app.patientName}.`);
+      const billSave = await insertBillingRecord(newInvoice);
+      if (billSave.ok && billSave.invoice) {
+        setInvoices(prev => [billSave.invoice!, ...prev]);
+        pushActivity("Billing", `Invoice ${invoiceNum} generated for ${app.patientName}.`);
+      }
     }
     if (selectedSlotData && selectedSlotData.appointment?.id === apptId) {
       setSelectedSlotData(null);
@@ -7013,9 +7256,9 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         setPayCustomItems([]);
       } else {
         // Create quick invoice if not already created
-        const invoiceNum = `INV-${1000 + invoices.length + 1}`;
+        const invoiceNum = getNextInvoiceId();
         const treatmentCost = 0;
-        const invoiceItems = [{ description: `${app.treatment} Fee`, amount: treatmentCost }];
+        const invoiceItems = [{ description: `${app.treatment} Fee`, quantity: 1, unitPrice: treatmentCost, amount: treatmentCost }];
         const sub = treatmentCost;
         const tot = sub;
 
@@ -7032,12 +7275,16 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           total: tot,
           paidAmount: 0,
           status: "Pending",
-          paymentDate: dynamicTodayUiDate,
+          paymentDate: getTodayKolkataDbDate(),
           paymentLogs: []
         };
-        setInvoices(prev => [newInvoice, ...prev]);
-        await insertBillingRecord(newInvoice);
-        setSelectedInvoiceForPayment(newInvoice);
+        const billSave = await insertBillingRecord(newInvoice);
+        if (!billSave.ok || !billSave.invoice) {
+          showToast(billSave.error || "Failed to generate invoice in database.", "error");
+          return;
+        }
+        setInvoices(prev => [billSave.invoice!, ...prev]);
+        setSelectedInvoiceForPayment(billSave.invoice);
         setPayCash(0);
         setPayUpi(0);
         setPayCard(0);
@@ -7364,22 +7611,27 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       const newInvoice: InvoiceItem = {
         id: invoiceNum,
         patientId: pat.id,
+        patientUuid: pat.uuid,
         patientName: pat.name,
         doctor: pat.preferredDentist || pat.preferred_dentist || doctors[0]?.name || "",
         treatment: "Consultation",
-        items: [{ description: "Consultation Fee", amount: 500 }],
+        items: [{ description: "Consultation Fee", quantity: 1, unitPrice: 500, amount: 500 }],
         discount: 0,
         tax: 0,
         subtotal: 500,
         total: 500,
         paidAmount: 0,
         status: "Pending",
-        paymentDate: dynamicTodayUiDate,
+        paymentDate: getTodayKolkataDbDate(),
         paymentLogs: []
       };
-      setInvoices(prev => [newInvoice, ...prev]);
-      await insertBillingRecord(newInvoice);
-      setSelectedInvoiceForPayment(newInvoice);
+      const billSave = await insertBillingRecord(newInvoice);
+      if (!billSave.ok || !billSave.invoice) {
+        showToast(billSave.error || "Failed to generate invoice in database.", "error");
+        return;
+      }
+      setInvoices(prev => [billSave.invoice!, ...prev]);
+      setSelectedInvoiceForPayment(billSave.invoice);
       setPayCash(0);
       setPayUpi(0);
       setPayCard(0);
@@ -9303,7 +9555,11 @@ ${clinicName}`;
       if (!patientItem) return null;
 
       const pAppts = appointments.filter(a => a.patientId === patientItem.id);
-      const pInvoices = invoices.filter(i => i.patientId === patientItem.id);
+      const pInvoices = invoices.filter(
+        i =>
+          i.patientId === patientItem.id ||
+          (i.patientUuid && patientItem.uuid && i.patientUuid === patientItem.uuid)
+      );
 
       const handleChartToothSelect = (toothIndex: number) => {
         if (activeTreatment) {
@@ -9468,7 +9724,25 @@ ${clinicName}`;
           setEditTreatmentAdvised(formatTreatmentAdvisedFromChart(currentChart));
 
           // Synchronize with Treatments History Log
-          const doctorObj = doctors.find(d => d.name === chartDoctor);
+          let patientUuid = patientItem.uuid;
+          if (!patientUuid) {
+            const { data: dbPat } = await supabase
+              .from("patients")
+              .select("id")
+              .eq("patient_id", patientItem.id)
+              .maybeSingle();
+            if (dbPat) {
+              patientUuid = dbPat.id;
+            }
+          }
+
+          if (!patientUuid) {
+            showToast("Failed to resolve patient database record for treatment log.", "error");
+            return;
+          }
+
+          const effectiveChartDoctor = chartDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "";
+          const doctorObj = doctors.find(d => d.name === effectiveChartDoctor);
           const treatCostVal = Number(chartCost) || 0;
           const treatDateVal = chartDate || getTodayKolkataDbDate();
           const procedureDisplayName = effectiveSub ? `${effectiveCategory} — ${effectiveSub}` : effectiveCategory;
@@ -9477,66 +9751,48 @@ ${clinicName}`;
             const toothObj = ALL_TEETH.find(t => t.index === tIdx);
             const fdi = toothObj?.fdi || tIdx;
             return {
-              patient_id: patientItem.uuid || patientItem.id,
+              patient_id: patientUuid,
               doctor_id: doctorObj?.id || null,
               name: procedureDisplayName,
               category: effectiveCategory,
-              sub_treatment: effectiveSub || null,
               stage: chartStatus,
-              notes: chartNotes.trim() || undefined,
-              diagnosis: chartDiagnosis.trim() || undefined,
+              notes: chartNotes.trim() || null,
+              diagnosis: chartDiagnosis.trim() || null,
               tooth_number: fdi,
               cost: treatCostVal,
               treatment_date: treatDateVal
             };
           });
 
-          const { data: insertedTreats } = await supabase
+          const { data: insertedTreats, error: treatInsErr } = await supabase
             .from("treatments")
             .insert(dbInsertRows)
             .select();
 
-          if (insertedTreats && insertedTreats.length > 0) {
-            const newTreatItems: TreatmentItem[] = insertedTreats.map((row: any) => ({
-              id: row.id,
-              name: row.name,
-              category: row.category || effectiveCategory,
-              subTreatment: row.sub_treatment || effectiveSub,
-              patient: patientItem.name,
-              doctor: chartDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-              stage: (row.stage === "Completed" || row.stage === "In Progress") ? row.stage : "Planned",
-              notes: row.notes || "",
-              nextVisit: "",
-              prescription: "",
-              tooth: row.tooth_number || undefined,
-              cost: Number(row.cost) || treatCostVal,
-              diagnosis: row.diagnosis || undefined,
-              date: row.treatment_date ? convertToUiDate(row.treatment_date) : convertToUiDate(treatDateVal)
-            }));
-            setTreatments(prev => [...newTreatItems, ...prev]);
-          } else {
-            const fallbackItems: TreatmentItem[] = targetTeeth.map((tIdx, idx) => {
-              const toothObj = ALL_TEETH.find(t => t.index === tIdx);
-              const fdi = toothObj?.fdi || tIdx;
-              return {
-                id: `tr-${Date.now()}-${idx}`,
-                name: procedureDisplayName,
-                category: effectiveCategory,
-                subTreatment: effectiveSub,
-                patient: patientItem.name,
-                doctor: chartDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-                stage: (chartStatus === "Completed" || chartStatus === "In Progress") ? chartStatus : "Planned",
-                notes: chartNotes.trim() || "",
-                nextVisit: "",
-                prescription: "",
-                tooth: fdi,
-                cost: treatCostVal,
-                diagnosis: chartDiagnosis.trim() || undefined,
-                date: convertToUiDate(treatDateVal)
-              };
-            });
-            setTreatments(prev => [...fallbackItems, ...prev]);
+          if (treatInsErr || !insertedTreats || insertedTreats.length === 0) {
+            console.error("Failed to save tooth treatment to treatments table:", treatInsErr?.message, treatInsErr?.code);
+            showToast(treatInsErr?.message || "Failed to save treatment to database.", "error");
+            return;
           }
+
+          const newTreatItems: TreatmentItem[] = insertedTreats.map((row: any) => ({
+            id: row.id,
+            patientId: row.patient_id || patientUuid,
+            name: row.name,
+            category: row.category || effectiveCategory,
+            subTreatment: effectiveSub,
+            patient: patientItem.name,
+            doctor: chartDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
+            stage: (row.stage === "Completed" || row.stage === "In Progress") ? row.stage : "Planned",
+            notes: row.notes || "",
+            nextVisit: "",
+            prescription: "",
+            tooth: row.tooth_number || undefined,
+            cost: row.cost !== null && row.cost !== undefined ? Number(row.cost) : treatCostVal,
+            diagnosis: row.diagnosis || undefined,
+            date: row.treatment_date ? convertToUiDate(row.treatment_date) : convertToUiDate(treatDateVal)
+          }));
+          setTreatments(prev => [...newTreatItems, ...prev]);
 
           const teethLabel = targetTeeth.map(tIdx => {
             const toothObj = ALL_TEETH.find(t => t.index === tIdx);
@@ -9550,6 +9806,7 @@ ${clinicName}`;
           setChartCategory("");
           setChartSubTreatment("");
           setChartTreatmentName("");
+          setChartCost("");
           setChartDiagnosis("");
           setChartNotes("");
         } finally {
@@ -10719,74 +10976,97 @@ ${clinicName}`;
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-                        {treatments.filter(t => t.patient === patientItem.name).length > 0 ? (
-                          treatments.filter(t => t.patient === patientItem.name).map((tr) => (
-                            <tr key={tr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
-                              <td className="py-3 text-slate-500 font-normal">{tr.date || tr.nextVisit || dynamicTodayUiDate}</td>
-                              <td className="py-3 font-bold text-slate-900 dark:text-white">{tr.name}</td>
-                              <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.tooth ? `#${tr.tooth}` : "-"}</td>
-                              <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.doctor || "Doctor"}</td>
-                              <td className="py-3">
-                                <span className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase ${
-                                  tr.stage === "Completed" ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40" :
-                                  tr.stage === "In Progress" ? "bg-blue-100 text-blue-800 dark:bg-blue-955/40" :
-                                  "bg-slate-100 text-slate-800 dark:bg-slate-900/40"
-                                }`}>
-                                  {tr.stage}
-                                </span>
-                              </td>
-                              <td className="py-3 font-bold">₹{(tr.cost || 0).toLocaleString()}</td>
-                              <td className="py-3 text-right">
-                                {!isReceptionist && (
-                                  <button
-                                    onClick={async () => {
-                                      if (tr.id && !tr.id.startsWith("tr-")) {
-                                        const { error: delErr } = await supabase
-                                          .from("treatments")
-                                          .delete()
-                                          .eq("id", tr.id);
-                                        if (delErr) {
-                                          showToast(delErr.message || "Failed to delete treatment from database.", "error");
-                                          return;
-                                        }
-                                      }
-                                      if (tr.tooth) {
-                                        const toothObj = ALL_TEETH.find(t => t.fdi === tr.tooth);
-                                        const toothIdx = toothObj?.index;
-                                        if (toothIdx !== undefined && patientItem.dentalChart && patientItem.dentalChart[toothIdx]) {
-                                          const currentChart = { ...patientItem.dentalChart };
-                                          const list = parseToothTreatments(currentChart[toothIdx]);
-                                          const filtered = list.filter(item => !item.toLowerCase().startsWith(tr.name.toLowerCase()));
-                                          if (filtered.length === 0) {
-                                            delete currentChart[toothIdx];
-                                          } else {
-                                            currentChart[toothIdx] = filtered.join(" | ");
+                        {(() => {
+                          const patientTreatmentsList = getSavedTreatmentsForPatient(patientItem);
+                          return patientTreatmentsList.length > 0 ? (
+                            patientTreatmentsList.map((tr) => (
+                              <tr key={tr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
+                                <td className="py-3 text-slate-500 font-normal">{tr.date || tr.nextVisit || dynamicTodayUiDate}</td>
+                                <td className="py-3 font-bold text-slate-900 dark:text-white">{tr.name}</td>
+                                <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.tooth ? `#${tr.tooth}` : "-"}</td>
+                                <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.doctor || "Doctor"}</td>
+                                <td className="py-3">
+                                  <span className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                    tr.stage === "Completed" ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40" :
+                                    tr.stage === "In Progress" ? "bg-blue-100 text-blue-800 dark:bg-blue-955/40" :
+                                    "bg-slate-100 text-slate-800 dark:bg-slate-900/40"
+                                  }`}>
+                                    {tr.stage}
+                                  </span>
+                                </td>
+                                <td className="py-3 font-bold">{formatCurrencyINR(tr.cost)}</td>
+                                <td className="py-3 text-right space-x-3">
+                                  {!isReceptionist && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingPatientTreatment(tr);
+                                          setEditTrName(tr.name || "");
+                                          setEditTrTooth(tr.tooth ? String(tr.tooth) : "");
+                                          setEditTrDoctor(tr.doctor || doctors[0]?.name || "");
+                                          setEditTrCost(tr.cost !== undefined && tr.cost !== null ? String(tr.cost) : "0");
+                                          setEditTrStatus(tr.stage || "Planned");
+                                          setEditTrDate(tr.date ? formatUiDateToDb(tr.date) : getTodayKolkataDbDate());
+                                          setEditTrDiagnosis(tr.diagnosis || "");
+                                          setEditTrNotes(tr.notes || "");
+                                        }}
+                                        className="text-blue-600 hover:underline font-bold cursor-pointer"
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (tr.id && !tr.id.startsWith("tr-")) {
+                                            const { error: delErr } = await supabase
+                                              .from("treatments")
+                                              .delete()
+                                              .eq("id", tr.id);
+                                            if (delErr) {
+                                              showToast(delErr.message || "Failed to delete treatment from database.", "error");
+                                              return;
+                                            }
                                           }
-                                          await supabase
-                                            .from("patients")
-                                            .update({ dental_chart: currentChart })
-                                            .eq("patient_id", selectedPatientId);
+                                          if (tr.tooth) {
+                                            const toothObj = ALL_TEETH.find(t => t.fdi === tr.tooth || t.index === tr.tooth);
+                                            const toothIdx = toothObj?.index;
+                                            if (toothIdx !== undefined && patientItem.dentalChart && patientItem.dentalChart[toothIdx]) {
+                                              const currentChart = { ...patientItem.dentalChart };
+                                              const list = parseToothTreatments(currentChart[toothIdx]);
+                                              const filtered = list.filter(item => !item.toLowerCase().startsWith(tr.name.toLowerCase()));
+                                              if (filtered.length === 0) {
+                                                delete currentChart[toothIdx];
+                                              } else {
+                                                currentChart[toothIdx] = filtered.join(" | ");
+                                              }
+                                              await supabase
+                                                .from("patients")
+                                                .update({ dental_chart: currentChart })
+                                                .eq("patient_id", selectedPatientId);
 
-                                          setPatients(prev => prev.map(p => p.id === selectedPatientId ? { ...p, dentalChart: currentChart } : p));
-                                          setEditTreatmentAdvised(formatTreatmentAdvisedFromChart(currentChart));
-                                        }
-                                      }
-                                      setTreatments(prev => prev.filter(t => t.id !== tr.id));
-                                      showToast("Treatment history log removed.", "success");
-                                    }}
-                                    className="text-red-500 hover:text-red-750 font-bold"
-                                  >
-                                    Delete
-                                  </button>
-                                )}
-                              </td>
+                                              setPatients(prev => prev.map(p => p.id === selectedPatientId ? { ...p, dentalChart: currentChart } : p));
+                                              setEditTreatmentAdvised(formatTreatmentAdvisedFromChart(currentChart));
+                                            }
+                                          }
+                                          setTreatments(prev => prev.filter(t => t.id !== tr.id));
+                                          showToast("Treatment history log removed.", "success");
+                                        }}
+                                        className="text-red-500 hover:text-red-750 font-bold cursor-pointer"
+                                      >
+                                        Delete
+                                      </button>
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={7} className="py-4 text-slate-400 text-center">No treatment history logged.</td>
                             </tr>
-                          ))
-                        ) : (
-                          <tr>
-                            <td colSpan={7} className="py-4 text-slate-400 text-center">No treatment history logged.</td>
-                          </tr>
-                        )}
+                          );
+                        })()}
                       </tbody>
                     </table>
                   </div>
@@ -11231,34 +11511,43 @@ ${clinicName}`;
                                     <td className="py-2.5 px-3 text-center font-bold text-slate-500 text-xs">
                                       {idx + 1}
                                     </td>
-                                    <td className="py-2.5 px-3">
-                                      <div className="space-y-1.5">
-                                        <select
-                                          className="h-8 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                          value={row.description}
-                                          onChange={(e) => handleUpdateTreatmentRow(row.id, "description", e.target.value)}
-                                        >
-                                          <option value="">-- Select from Treatment Catalogue --</option>
-                                          {TREATMENT_CATEGORIES.map((cat) => (
-                                            <optgroup key={cat.id} label={cat.displayName || cat.name}>
-                                              <option value={cat.name}>{cat.name}</option>
-                                              {cat.subTreatments?.map((sub) => (
-                                                <option key={sub} value={`${cat.name} - ${sub}`}>
-                                                  &nbsp;&nbsp;↳ {sub}
-                                                </option>
-                                              ))}
-                                            </optgroup>
-                                          ))}
-                                        </select>
-                                        <input
-                                          type="text"
-                                          placeholder="Or specify custom description / tooth number..."
-                                          value={row.description}
-                                          onChange={(e) => handleUpdateTreatmentRow(row.id, "description", e.target.value)}
-                                          className="h-7 w-full rounded border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 px-2 text-[11px] text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                        />
-                                      </div>
-                                    </td>
+                                      <td className="py-2.5 px-3">
+                                        <div className="space-y-1.5">
+                                          <select
+                                            className="h-8 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                            value={row.treatmentId ? `__tr__${row.treatmentId}` : row.description}
+                                            onChange={(e) => handleSelectInvoiceTreatmentOption(row.id, e.target.value, currentPat)}
+                                          >
+                                            <option value="">-- Select Saved Treatment or Catalogue --</option>
+                                            {getSavedTreatmentsForPatient(currentPat).length > 0 && (
+                                              <optgroup label="Patient's Saved Treatments">
+                                                {getSavedTreatmentsForPatient(currentPat).map((tr) => (
+                                                  <option key={tr.id} value={`__tr__${tr.id}`}>
+                                                    {tr.name}{tr.tooth ? ` (#${tr.tooth})` : ""} — {formatCurrencyINR(tr.cost)}
+                                                  </option>
+                                                ))}
+                                              </optgroup>
+                                            )}
+                                            {TREATMENT_CATEGORIES.map((cat) => (
+                                              <optgroup key={cat.id} label={cat.displayName || cat.name}>
+                                                <option value={cat.name}>{cat.name}</option>
+                                                {cat.subTreatments?.map((sub) => (
+                                                  <option key={sub} value={`${cat.name} - ${sub}`}>
+                                                    &nbsp;&nbsp;↳ {sub}
+                                                  </option>
+                                                ))}
+                                              </optgroup>
+                                            ))}
+                                          </select>
+                                          <input
+                                            type="text"
+                                            placeholder="Or specify custom description / tooth number..."
+                                            value={row.description}
+                                            onChange={(e) => handleUpdateTreatmentRow(row.id, "description", e.target.value)}
+                                            className="h-7 w-full rounded border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 px-2 text-[11px] text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                          />
+                                        </div>
+                                      </td>
                                     <td className="py-2.5 px-3 text-center align-top pt-3">
                                       <input
                                         type="number"
@@ -11482,7 +11771,7 @@ ${clinicName}`;
                       <div className="flex flex-col sm:flex-row justify-end items-center gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
                         <button
                           type="button"
-                          onClick={resetMultiTreatmentForm}
+                          onClick={() => resetMultiTreatmentForm()}
                           className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300 font-bold transition-colors cursor-pointer w-full sm:w-auto"
                         >
                           Reset Form
@@ -11537,23 +11826,36 @@ ${clinicName}`;
                               {inv.status !== "Paid" && (
                                 <button
                                   onClick={async () => {
-                                    const { error } = await supabase
+                                    const todayDb = getTodayKolkataDbDate();
+                                    let markQuery = supabase
                                       .from("billing")
-                                      .update({ status: "Paid", paid_amount: inv.total, payment_date: getTodayKolkataDbDate() })
-                                      .eq("invoice_id", inv.id);
+                                      .update({ status: "Paid", paid_amount: inv.total, payment_date: todayDb });
+                                    if (inv.uuid) {
+                                      markQuery = markQuery.eq("id", inv.uuid);
+                                    } else {
+                                      markQuery = markQuery.eq(billingIdColumnRef.current, inv.id);
+                                    }
+                                    const { data: updatedRow, error } = await markQuery.select().single();
 
-                                    if (error) {
-                                      showToast("Failed to update payment status in database.", "error");
+                                    if (error || !updatedRow) {
+                                      showToast(error?.message || "Failed to update payment status in database.", "error");
                                       return;
                                     }
 
+                                    const synced = mapDbBillingRowToInvoiceItem(updatedRow, patients);
+                                    const nextInvoices = invoices.map(i => (inv.uuid ? i.uuid === inv.uuid : i.id === inv.id) ? synced : i);
+                                    const patPending = nextInvoices
+                                      .filter(i => i.patientId === inv.patientId || (i.patientUuid && inv.patientUuid && i.patientUuid === inv.patientUuid))
+                                      .reduce((sum, i) => sum + Math.max(0, i.total - i.paidAmount), 0);
+                                    const newBal = patPending > 0 ? `₹${patPending.toLocaleString("en-IN")}` : "₹0";
+
                                     await supabase
                                       .from("patients")
-                                      .update({ balance: "₹0" })
+                                      .update({ balance: newBal })
                                       .eq("patient_id", inv.patientId);
 
-                                    setInvoices(prev => prev.map(i => i.id === inv.id ? { ...i, status: "Paid", paidAmount: i.total } : i));
-                                    setPatients(prev => prev.map(p => p.id === inv.patientId ? { ...p, balance: "₹0" } : p));
+                                    setInvoices(nextInvoices);
+                                    setPatients(prev => prev.map(p => p.id === inv.patientId ? { ...p, balance: newBal } : p));
                                     showToast("Invoice marked as Paid.", "success");
                                   }}
                                   className="text-emerald-600 hover:underline font-bold"
@@ -13284,7 +13586,7 @@ ${clinicName}`;
     const pat = patients.find(p => p.name === tr.patient || p.id === tr.patient);
     const patName = tr.patient || "Patient";
     const patId = pat?.id || "DS-1001";
-    const cost = tr.cost || (tr.name.includes("Implant") ? 35000 : tr.name.includes("Crown") ? 12000 : tr.name.includes("Orthodontic") ? 45000 : tr.name.includes("Scaling") ? 2500 : tr.name.includes("Extraction") ? 3500 : 8500);
+    const cost = tr.cost !== undefined && tr.cost !== null ? Number(tr.cost) : 0;
     const paid = tr.stage === "Completed" ? cost : Math.round(cost * 0.6);
     const remaining = cost - paid;
     const invId = `INV-${tr.id.replace(/\D/g, '') || '1001'}`;
@@ -13585,8 +13887,7 @@ ${clinicName}`;
                   const visits = getPatientVisitsList(tr, pTreatments, pAppts);
                   const total = visits.length;
                   const completed = visits.filter(v => v.isCompleted).length;
-                  const planName = tr.treatmentPlan || tr.name;
-                  const costVal = tr.cost !== undefined && tr.cost > 0 ? tr.cost : (planName.includes("Implant") ? 35000 : planName.includes("Crown") ? 12000 : planName.includes("Orthodontic") ? 45000 : planName.includes("Scaling") ? 2500 : planName.includes("Extraction") ? 3500 : 8500);
+                  const costVal = tr.cost !== undefined && tr.cost !== null ? Number(tr.cost) : 0;
                   const isCompleted = tr.stage === "Completed" || (total > 0 && completed === total);
 
                   return (
@@ -13667,8 +13968,9 @@ ${clinicName}`;
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-900 text-slate-705">
-              {invoices.map((inv) => (
-                <tr key={inv.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-900/10 transition-colors">
+              {invoices.length > 0 ? (
+              invoices.map((inv) => (
+                <tr key={inv.uuid || inv.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-900/10 transition-colors">
                   <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap">
                     <button onClick={() => setLastGeneratedReceipt(inv)} className="text-blue-600 hover:underline cursor-pointer">{inv.id}</button>
                   </td>
@@ -13722,7 +14024,12 @@ ${clinicName}`;
                     </div>
                   </td>
                 </tr>
-              ))}
+              ))
+              ) : (
+                <tr>
+                  <td colSpan={7} className="py-6 text-slate-400 text-center">No billing statements generated.</td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -13877,10 +14184,19 @@ ${clinicName}`;
                                   <div className="space-y-1.5">
                                     <select
                                       className="h-8 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                      value={row.description}
-                                      onChange={(e) => handleUpdateTreatmentRow(row.id, "description", e.target.value)}
+                                      value={row.treatmentId ? `__tr__${row.treatmentId}` : row.description}
+                                      onChange={(e) => handleSelectInvoiceTreatmentOption(row.id, e.target.value, modalPat)}
                                     >
-                                      <option value="">-- Select from Treatment Catalogue --</option>
+                                      <option value="">-- Select Saved Treatment or Catalogue --</option>
+                                      {getSavedTreatmentsForPatient(modalPat).length > 0 && (
+                                        <optgroup label="Patient's Saved Treatments">
+                                          {getSavedTreatmentsForPatient(modalPat).map((tr) => (
+                                            <option key={tr.id} value={`__tr__${tr.id}`}>
+                                              {tr.name}{tr.tooth ? ` (#${tr.tooth})` : ""} — {formatCurrencyINR(tr.cost)}
+                                            </option>
+                                          ))}
+                                        </optgroup>
+                                      )}
                                       {TREATMENT_CATEGORIES.map((cat) => (
                                         <optgroup key={cat.id} label={cat.displayName || cat.name}>
                                           <option value={cat.name}>{cat.name}</option>
@@ -19101,6 +19417,198 @@ ${clinicName}`;
                   className="h-9 px-5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold flex items-center gap-2 cursor-pointer"
                 >
                   {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save Phase"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT PATIENT TREATMENT MODAL (COST, STAGE & DETAILS) */}
+      {editingPatientTreatment && (
+        <div className="fixed inset-0 z-55 flex items-center justify-center bg-slate-950/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden text-xs font-semibold animate-fadeIn">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <Pencil className="h-4 w-4 text-blue-600" />
+                <span className="font-bold text-[14px]">Edit Treatment Record</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingPatientTreatment(null)}
+                className="text-slate-400 hover:text-slate-600 font-bold text-lg cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingPatientTreatment || isSavingEditTreatment) return;
+                if (!editTrName.trim()) {
+                  showToast("Treatment name is required.", "error");
+                  return;
+                }
+                const numericCost = Number(editTrCost);
+                if (Number.isNaN(numericCost) || numericCost < 0) {
+                  showToast("Please enter a valid non-negative procedure cost.", "error");
+                  return;
+                }
+
+                setIsSavingEditTreatment(true);
+                try {
+                  const docObj = doctors.find(d => d.name === editTrDoctor);
+                  const parsedEdit = parseTreatmentEntry(editTrName.trim(), treatmentCategories);
+                  const updatePayload = {
+                    name: editTrName.trim(),
+                    category: parsedEdit.category || null,
+                    doctor_id: docObj?.id || null,
+                    stage: editTrStatus,
+                    tooth_number: editTrTooth ? Number(editTrTooth) : null,
+                    cost: numericCost,
+                    diagnosis: editTrDiagnosis.trim() || null,
+                    notes: editTrNotes.trim() || null,
+                    treatment_date: editTrDate || getTodayKolkataDbDate()
+                  };
+
+                  const { data: updatedTr, error: updErr } = await supabase
+                    .from("treatments")
+                    .update(updatePayload)
+                    .eq("id", editingPatientTreatment.id)
+                    .select()
+                    .single();
+
+                  if (updErr || !updatedTr) {
+                    console.error("Failed to update treatment in database:", updErr?.message, updErr?.code);
+                    showToast(updErr?.message || "Failed to update treatment in database.", "error");
+                    return;
+                  }
+
+                  const savedCost = updatedTr.cost !== null && updatedTr.cost !== undefined
+                    ? Number(updatedTr.cost)
+                    : numericCost;
+
+                  setTreatments(prev =>
+                    prev.map(t =>
+                      t.id === editingPatientTreatment.id
+                        ? {
+                            ...t,
+                            name: updatedTr.name || editTrName.trim(),
+                            doctor: editTrDoctor || t.doctor,
+                            stage: (updatedTr.stage as any) || editTrStatus,
+                            tooth: updatedTr.tooth_number || undefined,
+                            cost: savedCost,
+                            diagnosis: updatedTr.diagnosis || undefined,
+                            notes: updatedTr.notes || "",
+                            date: updatedTr.treatment_date ? convertToUiDate(updatedTr.treatment_date) : t.date
+                          }
+                        : t
+                    )
+                  );
+
+                  setEditingPatientTreatment(null);
+                  showToast("Treatment record updated successfully.", "success");
+                } finally {
+                  setIsSavingEditTreatment(false);
+                }
+              }}
+              className="p-5 space-y-4"
+            >
+              <div>
+                <Label>Treatment Name</Label>
+                <Input
+                  value={editTrName}
+                  onChange={e => setEditTrName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <Label>Procedure Cost (₹)</Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={editTrCost}
+                    onChange={e => setEditTrCost(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <Label>Treatment Status</Label>
+                  <select
+                    className="flex h-9 w-full rounded-md border border-slate-200 bg-transparent px-3 py-1 text-xs focus:outline-none dark:border-slate-800 dark:bg-slate-900"
+                    value={editTrStatus}
+                    onChange={e => setEditTrStatus(e.target.value as any)}
+                  >
+                    <option value="Planned">Planned</option>
+                    <option value="In Progress">In Progress</option>
+                    <option value="Completed">Completed</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <Label>Doctor Assigned</Label>
+                  <select
+                    className="flex h-9 w-full rounded-md border border-slate-200 bg-transparent px-3 py-1 text-xs focus:outline-none dark:border-slate-800 dark:bg-slate-900"
+                    value={editTrDoctor}
+                    onChange={e => setEditTrDoctor(e.target.value)}
+                  >
+                    <option value="">-- Select Doctor --</option>
+                    {doctors.map(d => (
+                      <option key={d.name} value={d.name}>{d.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <Label>Treatment Date</Label>
+                  <Input
+                    type="date"
+                    value={editTrDate}
+                    onChange={e => setEditTrDate(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div>
+                <Label>Tooth (Optional FDI / Index)</Label>
+                <Input
+                  type="number"
+                  value={editTrTooth}
+                  onChange={e => setEditTrTooth(e.target.value)}
+                  placeholder="e.g. 46"
+                />
+              </div>
+              <div>
+                <Label>Diagnosis Notes</Label>
+                <Input
+                  value={editTrDiagnosis}
+                  onChange={e => setEditTrDiagnosis(e.target.value)}
+                  placeholder="Diagnosis notes..."
+                />
+              </div>
+              <div>
+                <Label>Procedure Notes / Remarks</Label>
+                <Input
+                  value={editTrNotes}
+                  onChange={e => setEditTrNotes(e.target.value)}
+                  placeholder="Procedure steps or remarks..."
+                />
+              </div>
+              <div className="flex gap-3 justify-end pt-4 border-t border-slate-100 dark:border-slate-800">
+                <Button
+                  type="button"
+                  onClick={() => setEditingPatientTreatment(null)}
+                  className="h-9 px-4 rounded border font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={isSavingEditTreatment}
+                  className="h-9 px-4 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
+                >
+                  {isSavingEditTreatment ? "Saving..." : "Save Changes"}
                 </Button>
               </div>
             </form>
