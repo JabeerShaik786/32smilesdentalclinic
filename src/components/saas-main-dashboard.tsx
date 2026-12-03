@@ -339,6 +339,13 @@ interface BackupHistoryItem {
   status: string;
 }
 
+interface TreatmentToothDetail {
+  tooth: number;
+  cost: number;
+  stage?: string;
+  notes?: string;
+}
+
 interface TreatmentItem {
   id: string;
   patientId?: string;
@@ -350,9 +357,17 @@ interface TreatmentItem {
   nextVisit: string;
   prescription: string;
   tooth?: number;
+  teeth?: number[];
+  toothDetails?: TreatmentToothDetail[];
+  treatmentGroupId?: string;
+  createdAt?: string;
+  memberIds?: string[];
   cost?: number;
   diagnosis?: string;
   date?: string;
+  completionDate?: string;
+  completedAt?: string;
+  reopenedAt?: string;
   treatmentPlan?: string;
   completedVisits?: number;
   totalVisits?: number;
@@ -663,6 +678,407 @@ export interface TreatmentVisitNode {
   subtitle?: string;
 }
 
+export function generateSessionUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export function parseTreatmentPhaseMetadata(notes?: string | null): {
+  currentPhase: string;
+  completedDate: string;
+  reopenNote: string;
+  sessionId: string;
+  toothDetails: TreatmentToothDetail[];
+  cleanNotes: string;
+} {
+  const raw = notes || "";
+  let currentPhase = "";
+  let completedDate = "";
+  let reopenNote = "";
+  let sessionId = "";
+  let toothDetails: TreatmentToothDetail[] = [];
+  const keptLines: string[] = [];
+
+  raw.split("\n").forEach((line) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("Phase: ")) {
+      currentPhase = trimmed.slice("Phase: ".length).trim();
+    } else if (trimmed.startsWith("[CompletedDate: ") && trimmed.endsWith("]")) {
+      completedDate = trimmed.slice("[CompletedDate: ".length, -1).trim();
+    } else if (trimmed.startsWith("[Reopened: ") && trimmed.endsWith("]")) {
+      reopenNote = trimmed.slice("[Reopened: ".length, -1).trim();
+    } else if (trimmed.startsWith("[SessionId: ") && trimmed.endsWith("]")) {
+      sessionId = trimmed.slice("[SessionId: ".length, -1).trim();
+    } else if (trimmed.startsWith("[TeethJson: ") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed.slice("[TeethJson: ".length, -1).trim());
+        if (Array.isArray(parsed)) {
+          toothDetails = parsed
+            .filter((item: any) => item && Number.isFinite(Number(item.tooth)))
+            .map((item: any) => ({
+              tooth: Number(item.tooth),
+              cost: Number(item.cost) || 0,
+              stage: item.stage || undefined,
+              notes: item.notes || "",
+            }));
+        }
+      } catch {
+        // Ignore malformed legacy tag cleanly
+      }
+    } else if (trimmed.length > 0) {
+      keptLines.push(line);
+    }
+  });
+
+  return {
+    currentPhase,
+    completedDate,
+    reopenNote,
+    sessionId,
+    toothDetails,
+    cleanNotes: keptLines.join("\n").trim(),
+  };
+}
+
+export function buildTreatmentPhaseNotes(params: {
+  existingNotes?: string | null;
+  phaseTitle?: string | null;
+  completedDate?: string | null;
+  reopenNote?: string | null;
+  sessionId?: string | null;
+  toothDetails?: TreatmentToothDetail[] | null;
+}): string {
+  const meta = parseTreatmentPhaseMetadata(params.existingNotes);
+  const lines: string[] = [];
+  if (params.phaseTitle && params.phaseTitle.trim()) {
+    lines.push(`Phase: ${params.phaseTitle.trim()}`);
+  }
+  if (params.completedDate && params.completedDate.trim()) {
+    lines.push(`[CompletedDate: ${params.completedDate.trim()}]`);
+  } else if (params.reopenNote && params.reopenNote.trim()) {
+    lines.push(`[Reopened: ${params.reopenNote.trim()}]`);
+  } else if (meta.reopenNote) {
+    lines.push(`[Reopened: ${meta.reopenNote}]`);
+  }
+  const effectiveSessionId = params.sessionId !== undefined ? params.sessionId : meta.sessionId;
+  if (effectiveSessionId && effectiveSessionId.trim()) {
+    lines.push(`[SessionId: ${effectiveSessionId.trim()}]`);
+  }
+  const effectiveToothDetails = params.toothDetails !== undefined ? params.toothDetails : meta.toothDetails;
+  if (Array.isArray(effectiveToothDetails) && effectiveToothDetails.length > 0) {
+    lines.push(`[TeethJson: ${JSON.stringify(effectiveToothDetails)}]`);
+  }
+  if (meta.cleanNotes) {
+    lines.push(meta.cleanNotes);
+  }
+  return lines.join("\n").trim();
+}
+
+export function getTreatmentTeethList(tr: TreatmentItem): number[] {
+  const set = new Set<number>();
+  if (Array.isArray(tr.teeth)) {
+    tr.teeth.forEach(n => {
+      if (Number.isFinite(Number(n))) set.add(Number(n));
+    });
+  }
+  if (Array.isArray(tr.toothDetails)) {
+    tr.toothDetails.forEach(td => {
+      if (td && Number.isFinite(Number(td.tooth))) set.add(Number(td.tooth));
+    });
+  }
+  const meta = parseTreatmentPhaseMetadata(tr.notes);
+  meta.toothDetails.forEach(td => {
+    if (Number.isFinite(Number(td.tooth))) set.add(Number(td.tooth));
+  });
+  if (tr.tooth && Number.isFinite(Number(tr.tooth))) {
+    set.add(Number(tr.tooth));
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+export function getTreatmentDisplayTitle(tr: TreatmentItem): string {
+  const teeth = getTreatmentTeethList(tr);
+  if (teeth.length > 1) {
+    return `${tr.name} (${teeth.length} Teeth)`;
+  }
+  return tr.name;
+}
+
+export function getTreatmentMemberIds(tr: TreatmentItem): string[] {
+  if (Array.isArray(tr.memberIds) && tr.memberIds.length > 0) {
+    return tr.memberIds;
+  }
+  return [tr.id];
+}
+
+export function groupTreatmentsForDisplay(rawTreatments: TreatmentItem[]): TreatmentItem[] {
+  const grouped: TreatmentItem[] = [];
+  const legacyBuckets = new Map<string, TreatmentItem[]>();
+
+  rawTreatments.forEach((tr) => {
+    const teeth = getTreatmentTeethList(tr);
+    // Already multi-tooth row or explicitly grouped via session ID without legacy duplicates
+    if (tr.treatmentGroupId) {
+      const existingIdx = grouped.findIndex(
+        g =>
+          g.treatmentGroupId &&
+          g.treatmentGroupId === tr.treatmentGroupId &&
+          (g.patientId === tr.patientId || g.patient.toLowerCase() === tr.patient.toLowerCase()) &&
+          g.name.toLowerCase() === tr.name.toLowerCase()
+      );
+      if (existingIdx >= 0) {
+        const target = grouped[existingIdx];
+        const mergedTeethSet = new Set<number>([...getTreatmentTeethList(target), ...teeth]);
+        const mergedDetailsMap = new Map<number, TreatmentToothDetail>();
+        (target.toothDetails || []).forEach(td => mergedDetailsMap.set(td.tooth, td));
+        if (tr.toothDetails && tr.toothDetails.length > 0) {
+          tr.toothDetails.forEach(td => mergedDetailsMap.set(td.tooth, td));
+        } else if (tr.tooth) {
+          mergedDetailsMap.set(tr.tooth, {
+            tooth: tr.tooth,
+            cost: Number(tr.cost) || 0,
+            stage: tr.stage,
+            notes: parseTreatmentPhaseMetadata(tr.notes).cleanNotes,
+          });
+        }
+        grouped[existingIdx] = {
+          ...target,
+          teeth: Array.from(mergedTeethSet).sort((a, b) => a - b),
+          toothDetails: Array.from(mergedDetailsMap.values()).sort((a, b) => a.tooth - b.tooth),
+          cost: (Number(target.cost) || 0) + (Number(tr.cost) || 0),
+          memberIds: [...getTreatmentMemberIds(target), ...getTreatmentMemberIds(tr)],
+        };
+        return;
+      }
+
+      const initialDetails =
+        tr.toothDetails && tr.toothDetails.length > 0
+          ? tr.toothDetails
+          : teeth.map(t => ({
+              tooth: t,
+              cost: teeth.length > 0 ? Math.round((Number(tr.cost) || 0) / teeth.length) : Number(tr.cost) || 0,
+              stage: tr.stage,
+              notes: parseTreatmentPhaseMetadata(tr.notes).cleanNotes,
+            }));
+      grouped.push({
+        ...tr,
+        teeth,
+        toothDetails: initialDetails,
+        memberIds: getTreatmentMemberIds(tr),
+      });
+      return;
+    }
+
+    // Legacy single-tooth rows created in the exact same Odontogram batch (within 10s of createdAt, same date/patient/name/doctor/stage)
+    const bucketKey = `${(tr.patientId || tr.patient || "").toLowerCase()}||${tr.name.trim().toLowerCase()}||${tr.stage}||${(tr.doctor || "").trim().toLowerCase()}||${tr.date || ""}`;
+    if (!legacyBuckets.has(bucketKey)) {
+      legacyBuckets.set(bucketKey, []);
+    }
+    legacyBuckets.get(bucketKey)!.push(tr);
+  });
+
+  legacyBuckets.forEach((items) => {
+    const used = new Set<number>();
+    for (let i = 0; i < items.length; i++) {
+      if (used.has(i)) continue;
+      used.add(i);
+      const base = items[i];
+      const baseTeeth = getTreatmentTeethList(base);
+      const cluster: TreatmentItem[] = [base];
+      const baseTime = base.createdAt ? new Date(base.createdAt).getTime() : NaN;
+
+      if (baseTeeth.length <= 1 && base.tooth && Number.isFinite(baseTime)) {
+        const seenTeeth = new Set<number>(baseTeeth);
+        for (let j = i + 1; j < items.length; j++) {
+          if (used.has(j)) continue;
+          const cand = items[j];
+          const candTime = cand.createdAt ? new Date(cand.createdAt).getTime() : NaN;
+          const candTeeth = getTreatmentTeethList(cand);
+          if (
+            cand.tooth &&
+            candTeeth.length === 1 &&
+            !seenTeeth.has(cand.tooth) &&
+            Number.isFinite(candTime) &&
+            Math.abs(candTime - baseTime) <= 10000
+          ) {
+            used.add(j);
+            seenTeeth.add(cand.tooth);
+            cluster.push(cand);
+          }
+        }
+      }
+
+      if (cluster.length === 1) {
+        const singleTeeth = getTreatmentTeethList(base);
+        const details =
+          base.toothDetails && base.toothDetails.length > 0
+            ? base.toothDetails
+            : singleTeeth.map(t => ({
+                tooth: t,
+                cost: singleTeeth.length > 0 ? Math.round((Number(base.cost) || 0) / singleTeeth.length) : Number(base.cost) || 0,
+                stage: base.stage,
+                notes: parseTreatmentPhaseMetadata(base.notes).cleanNotes,
+              }));
+        grouped.push({
+          ...base,
+          teeth: singleTeeth,
+          toothDetails: details,
+          memberIds: getTreatmentMemberIds(base),
+        });
+      } else {
+        const allTeeth = Array.from(
+          new Set(cluster.flatMap(c => getTreatmentTeethList(c)))
+        ).sort((a, b) => a - b);
+        const details: TreatmentToothDetail[] = cluster
+          .map(c => ({
+            tooth: c.tooth || 0,
+            cost: Number(c.cost) || 0,
+            stage: c.stage,
+            notes: parseTreatmentPhaseMetadata(c.notes).cleanNotes,
+          }))
+          .filter(d => d.tooth > 0)
+          .sort((a, b) => a.tooth - b.tooth);
+        const totalCost = cluster.reduce((sum, c) => sum + (Number(c.cost) || 0), 0);
+        grouped.push({
+          ...base,
+          teeth: allTeeth,
+          toothDetails: details,
+          cost: totalCost,
+          memberIds: cluster.map(c => c.id),
+        });
+      }
+    }
+  });
+
+  // Preserve recent-first chronological order matching DB fetch
+  return grouped.sort((a, b) => {
+    const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return tb - ta;
+  });
+}
+
+export function getPatientLastCompletedVisit(
+  pat: Patient,
+  appts: Appointment[],
+  rawTreatments: TreatmentItem[]
+): string {
+  const candidates: Date[] = [];
+
+  appts.forEach(a => {
+    const matchesPatient =
+      (a.patientId && a.patientId === pat.id) ||
+      (a.patientName && pat.name && a.patientName.trim().toLowerCase() === pat.name.trim().toLowerCase());
+    if (matchesPatient && a.status === "Completed" && a.date) {
+      const parsed = parseToDate(a.date);
+      if (parsed) candidates.push(parsed);
+    }
+  });
+
+  rawTreatments.forEach(t => {
+    const matchesPatient =
+      (t.patientId && pat.uuid && t.patientId === pat.uuid) ||
+      (t.patientId && t.patientId === pat.id) ||
+      (t.patient && pat.name && t.patient.trim().toLowerCase() === pat.name.trim().toLowerCase());
+    if (matchesPatient && t.stage === "Completed") {
+      const d = parseToDate(t.completionDate || t.date || "");
+      if (d) candidates.push(d);
+    }
+  });
+
+  if (candidates.length > 0) {
+    const latest = new Date(Math.max(...candidates.map(d => d.getTime())));
+    return latest.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  }
+
+  // Fallback for legacy records that predate appointment/treatment completion tracking
+  const hasClinicalHistory =
+    (Array.isArray(pat.prescriptions) && pat.prescriptions.length > 0) ||
+    (Array.isArray(pat.notes) && pat.notes.length > 0) ||
+    (pat.dentalChart && Object.keys(pat.dentalChart).length > 0);
+  if (hasClinicalHistory && pat.visit && pat.visit.trim() && pat.visit.trim() !== "—" && pat.visit.trim() !== "-") {
+    const parsedVisit = parseToDate(pat.visit);
+    if (parsedVisit) {
+      return parsedVisit.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    }
+    return pat.visit.trim();
+  }
+
+  return "No visits yet";
+}
+
+export function getTreatmentPhaseNames(treatmentName: string): string[] {
+  const lowerTitle = (treatmentName || "Consultation").toLowerCase();
+
+  if (lowerTitle.includes("root") || lowerTitle.includes("rct")) {
+    return [
+      "Consultation & Assessment",
+      "Dental X-Ray & Prep",
+      "Treatment – Visit 1 (Canal Prep)",
+      "Treatment Continued – Visit 2 (Obturation)",
+      "Tooth Restoration & Crown",
+      "Follow-up",
+      "Completed"
+    ];
+  }
+  if (lowerTitle.includes("crown") || lowerTitle.includes("bridge")) {
+    return [
+      "Consultation & Assessment",
+      "Impression & Prep",
+      "Temporary Fit",
+      "Crown Fabrication",
+      "Permanent Placement",
+      "Final Checkup",
+      "Completed"
+    ];
+  }
+  if (lowerTitle.includes("implant")) {
+    return [
+      "Consultation & Assessment",
+      "CBCT Scan & Planning",
+      "Implant Surgery",
+      "Healing & Osseointegration",
+      "Abutment & Crown Placement",
+      "Final Checkup",
+      "Completed"
+    ];
+  }
+  if (lowerTitle.includes("scaling") || lowerTitle.includes("clean")) {
+    return [
+      "Consultation & Assessment",
+      "Ultrasonic Scaling",
+      "Root Planing & Polishing",
+      "Fluoride Treatment",
+      "Maintenance",
+      "Completed"
+    ];
+  }
+  if (lowerTitle.includes("extraction") || lowerTitle.includes("surgery")) {
+    return [
+      "Consultation & Assessment",
+      "Pre-op X-Ray & Prep",
+      "Surgical Extraction",
+      "Post-op Healing Review",
+      "Completed"
+    ];
+  }
+  return [
+    "Consultation & Assessment",
+    "Dental X-Ray & Preparation",
+    "Treatment – Visit 1",
+    "Treatment Continued",
+    "Tooth Restoration & Completion",
+    "Follow-up",
+    "Completed"
+  ];
+}
+
 export function getPatientVisitsList(
   tr: TreatmentItem,
   patientTreatments: TreatmentItem[],
@@ -674,128 +1090,86 @@ export function getPatientVisitsList(
   );
 
   const mainTitle = tr.name || "Consultation";
-  const lowerTitle = mainTitle.toLowerCase();
-
-  let phaseNames: string[] = [];
-
-  if (lowerTitle.includes("root") || lowerTitle.includes("rct")) {
-    phaseNames = [
-      "Consultation & Assessment",
-      "Dental X-Ray & Prep",
-      "Treatment – Visit 1 (Canal Prep)",
-      "Treatment Continued – Visit 2 (Obturation)",
-      "Tooth Restoration & Crown",
-      "Completed & Follow-up"
-    ];
-  } else if (lowerTitle.includes("crown") || lowerTitle.includes("bridge")) {
-    phaseNames = [
-      "Consultation & Assessment",
-      "Impression & Prep",
-      "Temporary Fit",
-      "Crown Fabrication",
-      "Permanent Placement",
-      "Completed & Final Checkup"
-    ];
-  } else if (lowerTitle.includes("implant")) {
-    phaseNames = [
-      "Consultation & Assessment",
-      "CBCT Scan & Planning",
-      "Implant Surgery",
-      "Healing & Osseointegration",
-      "Abutment & Crown Placement",
-      "Completed & Final Checkup"
-    ];
-  } else if (lowerTitle.includes("scaling") || lowerTitle.includes("clean")) {
-    phaseNames = [
-      "Consultation & Assessment",
-      "Ultrasonic Scaling",
-      "Root Planing & Polishing",
-      "Fluoride Treatment",
-      "Completed & Maintenance"
-    ];
-  } else if (lowerTitle.includes("extraction") || lowerTitle.includes("surgery")) {
-    phaseNames = [
-      "Consultation & Assessment",
-      "Pre-op X-Ray & Prep",
-      "Surgical Extraction",
-      "Post-op Healing Review",
-      "Completed"
-    ];
-  } else {
-    phaseNames = [
-      "Planned",
-      "Consultation",
-      "Cleaning / Preparation",
-      "Treatment – Visit 1",
-      "Treatment Continued – Visit 2",
-      "Follow-up",
-      "Completed"
-    ];
-  }
+  const phaseNames = getTreatmentPhaseNames(mainTitle);
 
   const currentStageStr = (tr.stage || "").trim();
   const isOverallCompleted = currentStageStr === "Completed";
-
-  let notesPhase = "";
-  if (tr.notes && tr.notes.includes("Phase: ")) {
-    notesPhase = tr.notes.split("Phase: ")[1].split("\n")[0].trim();
-  }
+  const phaseMeta = parseTreatmentPhaseMetadata(tr.notes);
+  const notesPhase = phaseMeta.currentPhase;
 
   const completedAppts = pAppts.filter(a => a.status === "Completed");
   const activeAppts = pAppts.filter(a => a.status === "In Procedure" || a.status === "In Consultation" || a.status === "Waiting" || a.status === "Checked In" || a.status === "Scheduled");
 
-  let completedCount = completedAppts.length;
+  let completedCount = 0;
 
   if (isOverallCompleted) {
     completedCount = phaseNames.length;
+  } else if (notesPhase) {
+    const notesIdx = phaseNames.findIndex(
+      p => p.toLowerCase() === notesPhase.toLowerCase() || p.toLowerCase().includes(notesPhase.toLowerCase()) || notesPhase.toLowerCase().includes(p.toLowerCase())
+    );
+    if (notesIdx >= 0) {
+      completedCount = notesIdx;
+    } else if (notesPhase.toLowerCase() === "completed") {
+      completedCount = phaseNames.length - 1;
+    }
+  } else if (currentStageStr === "Planned") {
+    completedCount = 0;
   } else {
-    if (notesPhase) {
-      const notesIdx = phaseNames.findIndex(p => p.toLowerCase() === notesPhase.toLowerCase() || p.toLowerCase().includes(notesPhase.toLowerCase()) || notesPhase.toLowerCase().includes(p.toLowerCase()));
-      if (notesIdx >= 0) {
-        completedCount = Math.max(completedCount, notesIdx);
-      }
+    const stageIdx = phaseNames.findIndex(p => p.toLowerCase() === currentStageStr.toLowerCase() || p.toLowerCase().includes(currentStageStr.toLowerCase()));
+    if (stageIdx >= 0) {
+      completedCount = stageIdx;
     } else {
-      const stageIdx = phaseNames.findIndex(p => p.toLowerCase() === currentStageStr.toLowerCase() || p.toLowerCase().includes(currentStageStr.toLowerCase()));
-      if (stageIdx >= 0) {
-        completedCount = Math.max(completedCount, stageIdx);
-      }
+      // Legacy "In Progress" records without explicit phase tag start at phase 2 (index 1 completed = Consultation done)
+      completedCount = Math.min(phaseNames.length - 2, Math.max(1, completedAppts.length));
     }
   }
 
-  completedCount = Math.min(phaseNames.length, completedCount);
+  completedCount = Math.max(0, Math.min(phaseNames.length, completedCount));
 
   let activePhaseIdx = completedCount;
   if (activePhaseIdx >= phaseNames.length && !isOverallCompleted) {
     activePhaseIdx = phaseNames.length - 1;
   }
 
+  const finalCompletionLabel = tr.completionDate || (phaseMeta.completedDate ? convertToUiDate(phaseMeta.completedDate) : "") || tr.date || "";
+
   const nodes: TreatmentVisitNode[] = phaseNames.map((phaseTitle, idx) => {
     const isComp = idx < completedCount || isOverallCompleted;
     const isCurr = !isOverallCompleted && idx === activePhaseIdx;
     const isUpc = !isComp && !isCurr;
+    const isFinalCompletedPhase = idx === phaseNames.length - 1;
 
-    let dateStr = "Upcoming Phase";
+    let dateStr = isFinalCompletedPhase ? "Final Approval Needed" : "Upcoming Phase";
     if (isComp) {
-      const matchingCompAppt = completedAppts[idx];
-      if (matchingCompAppt && matchingCompAppt.date) {
-        dateStr = `Completed ${matchingCompAppt.date}`;
-      } else if (tr.date) {
-        dateStr = `Completed ${tr.date}`;
+      if (isFinalCompletedPhase && finalCompletionLabel) {
+        dateStr = `Completed ${finalCompletionLabel}`;
       } else {
-        dateStr = "Completed";
+        const matchingCompAppt = completedAppts[idx];
+        if (matchingCompAppt && matchingCompAppt.date) {
+          dateStr = `Completed ${matchingCompAppt.date}`;
+        } else if (isOverallCompleted && finalCompletionLabel) {
+          dateStr = `Completed ${finalCompletionLabel}`;
+        } else {
+          dateStr = "Completed";
+        }
       }
     } else if (isCurr) {
-      const matchingActiveAppt = activeAppts[0] || pAppts.find(a => a.status !== "Completed");
-      if (matchingActiveAppt && matchingActiveAppt.date) {
-        dateStr = `Scheduled: ${matchingActiveAppt.date} (${matchingActiveAppt.time || "10:00 AM"})`;
-      } else if (tr.nextVisit) {
-        dateStr = `Scheduled: ${tr.nextVisit}`;
+      if (isFinalCompletedPhase) {
+        dateStr = "Ready to Finalize";
       } else {
-        dateStr = "Active Session";
+        const matchingActiveAppt = activeAppts[0] || pAppts.find(a => a.status !== "Completed");
+        if (matchingActiveAppt && matchingActiveAppt.date) {
+          dateStr = `Scheduled: ${matchingActiveAppt.date} (${matchingActiveAppt.time || "10:00 AM"})`;
+        } else if (tr.nextVisit) {
+          dateStr = `Scheduled: ${tr.nextVisit}`;
+        } else {
+          dateStr = "Active Session";
+        }
       }
     } else {
       const upcomingAppt = pAppts[idx - completedCount];
-      if (upcomingAppt && upcomingAppt.date) {
+      if (!isFinalCompletedPhase && upcomingAppt && upcomingAppt.date) {
         dateStr = `Scheduled: ${upcomingAppt.date}`;
       }
     }
@@ -808,7 +1182,11 @@ export function getPatientVisitsList(
       isCompleted: isComp,
       isCurrent: isCurr,
       isUpcoming: isUpc,
-      subtitle: isComp ? "Completed" : isCurr ? "Active Treatment Phase" : "Upcoming Phase"
+      subtitle: isComp
+        ? (isFinalCompletedPhase && finalCompletionLabel ? `Finished on ${finalCompletionLabel}` : "Completed")
+        : isCurr
+        ? (isFinalCompletedPhase ? "Confirm to mark treatment Completed" : "Active Treatment Phase")
+        : (isFinalCompletedPhase ? "Final status after all phases" : "Upcoming Phase")
     };
   });
 
@@ -1335,6 +1713,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const supabase = useMemo(() => createClient(), []);
 
   const billingIdColumnRef = useRef<"receipt_id" | "invoice_id">("receipt_id");
+  const hasTreatmentCompletionColsRef = useRef<boolean>(false);
+  const hasTreatmentGroupColsRef = useRef<boolean>(false);
 
   const mapDbBillingRowToInvoiceItem = (b: any, patientsSource: Array<{ id?: string; patient_id?: string; uuid?: string; name?: string }>): InvoiceItem => {
     const rawLogs = Array.isArray(b.payment_logs) ? b.payment_logs : [];
@@ -1480,7 +1860,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           visit: p.visit || "",
           medicalNotes: p.medical_notes || "None",
           balance: p.balance || "₹0",
-          status: (p.status === "Active" || p.status === "Inactive") ? p.status : "Active",
+          status: typeof p.status === "string" && p.status.trim().toLowerCase() === "inactive" ? "Inactive" : "Active",
           dentalChart: p.dental_chart || {},
           prescriptions: p.prescriptions || [],
           files: Array.isArray(p.files) ? p.files : [],
@@ -1616,9 +1996,38 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       console.error("Failed to load treatments from database:", treatErr.message, treatErr.code);
       showToast("Error loading treatments from database.", "error");
     } else if (dbTreatments) {
+      if (dbTreatments.length > 0 && ("completion_date" in dbTreatments[0] || "completed_at" in dbTreatments[0])) {
+        hasTreatmentCompletionColsRef.current = true;
+      }
+      if (dbTreatments.length > 0 && ("treatment_group_id" in dbTreatments[0] || "teeth_numbers" in dbTreatments[0] || "tooth_details" in dbTreatments[0])) {
+        hasTreatmentGroupColsRef.current = true;
+      }
       const mappedTr: TreatmentItem[] = dbTreatments.map((t: any) => {
         const patRecord = dbPatients?.find((p: any) => p.id === t.patient_id);
         const docRecord = dbDoctors?.find((d: any) => d.id === t.doctor_id);
+        const phaseMeta = parseTreatmentPhaseMetadata(t.notes);
+        const rawCompletionDb = t.completion_date || phaseMeta.completedDate || (t.completed_at ? String(t.completed_at).slice(0, 10) : "");
+        const resolvedCompletionUi = rawCompletionDb
+          ? convertToUiDate(rawCompletionDb)
+          : (t.stage === "Completed" ? (t.treatment_date ? convertToUiDate(t.treatment_date) : (t.updated_at ? formatTimestampToKolkataUi(t.updated_at) : "")) : "");
+
+        const dbTeethArr: number[] = Array.isArray(t.teeth_numbers)
+          ? t.teeth_numbers.map((n: any) => Number(n)).filter((n: number) => Number.isFinite(n))
+          : [];
+        const dbToothDetails: TreatmentToothDetail[] = Array.isArray(t.tooth_details) && t.tooth_details.length > 0
+          ? t.tooth_details.map((td: any) => ({
+              tooth: Number(td.tooth),
+              cost: Number(td.cost) || 0,
+              stage: td.stage || undefined,
+              notes: td.notes || "",
+            }))
+          : phaseMeta.toothDetails;
+        const mergedTeethSet = new Set<number>([
+          ...dbTeethArr,
+          ...dbToothDetails.map(td => td.tooth),
+          ...(t.tooth_number ? [Number(t.tooth_number)] : []),
+        ]);
+        const teethList = Array.from(mergedTeethSet).filter(n => Number.isFinite(n)).sort((a, b) => a - b);
 
         return {
           id: t.id,
@@ -1630,10 +2039,17 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           notes: t.notes || "",
           nextVisit: (t as any).next_visit ? convertToUiDate((t as any).next_visit) : "",
           prescription: "",
-          tooth: t.tooth_number || undefined,
+          tooth: teethList[0] || t.tooth_number || undefined,
+          teeth: teethList,
+          toothDetails: dbToothDetails.length > 0 ? dbToothDetails : undefined,
+          treatmentGroupId: t.treatment_group_id || phaseMeta.sessionId || undefined,
+          createdAt: t.created_at || undefined,
           cost: t.cost !== null && t.cost !== undefined ? Number(t.cost) : 0,
           diagnosis: t.diagnosis || undefined,
-          date: t.treatment_date ? convertToUiDate(t.treatment_date) : (t.created_at ? formatTimestampToKolkataUi(t.created_at) : undefined)
+          date: t.treatment_date ? convertToUiDate(t.treatment_date) : (t.created_at ? formatTimestampToKolkataUi(t.created_at) : undefined),
+          completionDate: resolvedCompletionUi || undefined,
+          completedAt: t.completed_at || rawCompletionDb || undefined,
+          reopenedAt: t.reopened_at || undefined,
         };
       });
       setTreatments(mappedTr);
@@ -2179,59 +2595,281 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [editInvoicePaymentDate, setEditInvoicePaymentDate] = useState("");
   const [savingInvoice, setSavingInvoice] = useState(false);
 
+  // Patient Active/Inactive filter & toggle modal states
+  const [patientsStatusFilter, setPatientsStatusFilter] = useState<"All" | "Active" | "Inactive">("All");
+  const [patientStatusConfirmTarget, setPatientStatusConfirmTarget] = useState<{
+    patient: Patient;
+    nextStatus: "Active" | "Inactive";
+  } | null>(null);
+  const [isUpdatingPatientStatus, setIsUpdatingPatientStatus] = useState(false);
+
+  const handleConfirmPatientStatusChange = async () => {
+    if (!patientStatusConfirmTarget || isUpdatingPatientStatus) return;
+    if (userRole !== "owner" && userRole !== "receptionist") {
+      showToast("Only authorized clinic staff can change patient status.", "error");
+      return;
+    }
+
+    const { patient: targetPat, nextStatus } = patientStatusConfirmTarget;
+    setIsUpdatingPatientStatus(true);
+    try {
+      const { data: updatedRow, error } = targetPat.uuid
+        ? await supabase
+            .from("patients")
+            .update({ status: nextStatus })
+            .eq("id", targetPat.uuid)
+            .select("id, patient_id, status")
+            .single()
+        : await supabase
+            .from("patients")
+            .update({ status: nextStatus })
+            .eq("patient_id", targetPat.id)
+            .select("id, patient_id, status")
+            .single();
+
+      if (error) {
+        console.error("Failed to update patient status in database:", error.message, error.code);
+        showToast(error.message || "Failed to update patient status in database.", "error");
+        return;
+      }
+
+      const persistedStatus: "Active" | "Inactive" =
+        typeof updatedRow?.status === "string" && updatedRow.status.trim().toLowerCase() === "inactive"
+          ? "Inactive"
+          : typeof updatedRow?.status === "string" && updatedRow.status.trim().toLowerCase() === "active"
+          ? "Active"
+          : nextStatus;
+
+      setPatients(prev =>
+        prev.map(p =>
+          (targetPat.uuid && p.uuid === targetPat.uuid) || p.id === targetPat.id
+            ? { ...p, status: persistedStatus }
+            : p
+        )
+      );
+
+      showToast(
+        `${targetPat.name} has been marked as ${persistedStatus}.`,
+        "success"
+      );
+      setPatientStatusConfirmTarget(null);
+    } finally {
+      setIsUpdatingPatientStatus(false);
+    }
+  };
+
+  // Treatments filter, Completion Confirmation & Reopen Modal states
+  const [treatmentsStatusFilter, setTreatmentsStatusFilter] = useState<"All" | "In Progress" | "Planned" | "Completed">("All");
+  const [completingTreatmentConfirm, setCompletingTreatmentConfirm] = useState<{
+    treatment: TreatmentItem;
+    pendingPhases: TreatmentVisitNode[];
+    completionDate: string;
+    acknowledgedPending: boolean;
+  } | null>(null);
+  const [reopeningTreatmentConfirm, setReopeningTreatmentConfirm] = useState<{
+    treatment: TreatmentItem;
+    targetPhase: string;
+    reason: string;
+  } | null>(null);
+
   // Update Treatment Phase Modal states & handler
   const [editingPhaseTreatment, setEditingPhaseTreatment] = useState<TreatmentItem | null>(null);
   const [selectedPhaseStage, setSelectedPhaseStage] = useState<string>("In Progress");
   const [savingPhase, setSavingPhase] = useState(false);
 
-  const handleSaveTreatmentPhase = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingPhaseTreatment) return;
+  const persistTreatmentPhaseUpdate = async (
+    tr: TreatmentItem,
+    targetStage: "Planned" | "In Progress" | "Completed",
+    nextPhaseTitle: string,
+    options: { completionDateDb?: string; reopenReason?: string } = {}
+  ): Promise<boolean> => {
+    const isCompleting = targetStage === "Completed";
+    const completionDateDb = isCompleting ? (options.completionDateDb || getTodayKolkataDbDate()) : "";
+    const reopenNote = !isCompleting && tr.stage === "Completed"
+      ? `${getTodayKolkataDbDate()}${options.reopenReason ? ` - ${options.reopenReason}` : ""}`
+      : undefined;
 
-    setSavingPhase(true);
+    const updatedNotes = buildTreatmentPhaseNotes({
+      existingNotes: tr.notes,
+      phaseTitle: nextPhaseTitle,
+      completedDate: isCompleting ? completionDateDb : null,
+      reopenNote: reopenNote || null,
+      sessionId: tr.treatmentGroupId,
+      toothDetails: tr.toothDetails,
+    });
 
-    // Map UI clinical phase to valid DB stage ("Planned", "In Progress", or "Completed")
-    const dbStage: "Planned" | "In Progress" | "Completed" = selectedPhaseStage === "Completed"
-      ? "Completed"
-      : selectedPhaseStage === "Planned"
-      ? "Planned"
-      : "In Progress";
+    const dbPayload: Record<string, any> = {
+      stage: targetStage,
+      status: isCompleting ? "Completed" : "Active",
+      notes: updatedNotes,
+    };
 
-    // Encode clinical phase name in notes to persist without violating treatments_stage_check constraint
-    const existingNotesClean = (editingPhaseTreatment.notes || "").replace(/Phase: [^\n]+\n?/, "").trim();
-    const updatedNotes = selectedPhaseStage !== "Completed" && selectedPhaseStage !== "Planned"
-      ? `Phase: ${selectedPhaseStage}${existingNotesClean ? `\n${existingNotesClean}` : ""}`
-      : existingNotesClean;
+    if (hasTreatmentCompletionColsRef.current) {
+      if (isCompleting) {
+        dbPayload.completion_date = completionDateDb;
+        dbPayload.completed_at = new Date().toISOString();
+      } else if (tr.stage === "Completed") {
+        dbPayload.completion_date = null;
+        dbPayload.completed_at = null;
+        dbPayload.reopened_at = new Date().toISOString();
+      }
+    }
 
-    const { data: updatedDb, error: updateErr } = await supabase
-      .from("treatments")
-      .update({
-        stage: dbStage,
-        notes: updatedNotes
-      })
-      .eq("id", editingPhaseTreatment.id)
-      .select()
-      .single();
+    const memberIds = getTreatmentMemberIds(tr);
+    const { data: updatedRows, error: updateErr } = memberIds.length > 1
+      ? await supabase.from("treatments").update(dbPayload).in("id", memberIds).select()
+      : await supabase.from("treatments").update(dbPayload).eq("id", tr.id).select();
+
+    const updatedDb = Array.isArray(updatedRows) ? updatedRows[0] : null;
 
     if (updateErr) {
       console.error("Failed to update treatment phase in database:", updateErr?.message, updateErr?.code);
       showToast(updateErr?.message || "Failed to update treatment phase in database.", "error");
-      setSavingPhase(false);
+      return false;
+    }
+
+    const finalStage = (updatedDb?.stage as any) || targetStage;
+    const finalCompletionDate = isCompleting
+      ? convertToUiDate(updatedDb?.completion_date || completionDateDb)
+      : undefined;
+
+    const patchItem = (item: TreatmentItem): TreatmentItem => ({
+      ...item,
+      stage: finalStage,
+      notes: buildTreatmentPhaseNotes({
+        existingNotes: item.notes,
+        phaseTitle: nextPhaseTitle,
+        completedDate: isCompleting ? completionDateDb : null,
+        reopenNote: reopenNote || null,
+        sessionId: item.treatmentGroupId,
+        toothDetails: item.toothDetails,
+      }),
+      completionDate: isCompleting ? finalCompletionDate : undefined,
+      completedAt: isCompleting ? (updatedDb?.completed_at || completionDateDb) : undefined,
+      reopenedAt: !isCompleting && tr.stage === "Completed" ? new Date().toISOString() : item.reopenedAt,
+    });
+
+    const memberSet = new Set(memberIds);
+    setTreatments(prev => prev.map(t => (memberSet.has(t.id) ? patchItem(t) : t)));
+    if (selectedTreatmentDetail && (selectedTreatmentDetail.id === tr.id || memberSet.has(selectedTreatmentDetail.id))) {
+      setSelectedTreatmentDetail(prev => (prev ? patchItem(prev) : null));
+    }
+
+    return true;
+  };
+
+  const openCompleteTreatmentConfirmation = (tr: TreatmentItem) => {
+    if (isReceptionist) {
+      showToast("Only authorized clinical users can finalize a treatment.", "error");
+      return;
+    }
+    const nodes = getPatientVisitsList(tr, treatments, appointments);
+    const clinicalNodes = nodes.slice(0, -1);
+    const pendingPhases = clinicalNodes.filter(n => !n.isCompleted);
+    setCompletingTreatmentConfirm({
+      treatment: tr,
+      pendingPhases,
+      completionDate: getTodayKolkataDbDate(),
+      acknowledgedPending: pendingPhases.length === 0,
+    });
+  };
+
+  const handleAdvanceSinglePhase = async (tr: TreatmentItem) => {
+    if (isReceptionist) {
+      showToast("Only authorized clinical users can update clinical phases.", "error");
+      return;
+    }
+    const nodes = getPatientVisitsList(tr, treatments, appointments);
+    const activeIdx = nodes.findIndex(n => n.isCurrent);
+    if (activeIdx < 0 || savingPhase) return;
+
+    const isLastClinicalPhase = activeIdx === nodes.length - 2;
+    const nextNode = nodes[activeIdx + 1];
+    if (!nextNode) return;
+
+    setSavingPhase(true);
+    const ok = await persistTreatmentPhaseUpdate(tr, "In Progress", nextNode.title);
+    setSavingPhase(false);
+    if (!ok) return;
+
+    if (isLastClinicalPhase) {
+      showToast(`Completed Phase ${activeIdx + 1}. All clinical phases finished — ready to mark Completed.`, "success");
+    } else {
+      showToast(`Completed Phase ${activeIdx + 1}. Moved to ${nextNode.title}.`, "success");
+    }
+  };
+
+  const handleConfirmFinalizeCompletion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!completingTreatmentConfirm || savingPhase) return;
+    if (isReceptionist) {
+      showToast("Only authorized clinical users can finalize a treatment.", "error");
+      return;
+    }
+    const { treatment, pendingPhases, completionDate, acknowledgedPending } = completingTreatmentConfirm;
+    if (pendingPhases.length > 0 && !acknowledgedPending) {
+      showToast("Please confirm completion of pending clinical phases before finalizing.", "error");
+      return;
+    }
+    const dateDb = completionDate || getTodayKolkataDbDate();
+    setSavingPhase(true);
+    const ok = await persistTreatmentPhaseUpdate(treatment, "Completed", "Completed", {
+      completionDateDb: dateDb,
+    });
+    setSavingPhase(false);
+    if (ok) {
+      setCompletingTreatmentConfirm(null);
+      setEditingPhaseTreatment(null);
+      showToast(`Treatment "${treatment.name}" marked as Completed (100%).`, "success");
+    }
+  };
+
+  const handleConfirmReopenTreatment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reopeningTreatmentConfirm || savingPhase) return;
+    if (isReceptionist) {
+      showToast("Only authorized clinical users can reopen a completed treatment.", "error");
+      return;
+    }
+    const { treatment, targetPhase, reason } = reopeningTreatmentConfirm;
+    setSavingPhase(true);
+    const ok = await persistTreatmentPhaseUpdate(treatment, "In Progress", targetPhase, {
+      reopenReason: reason.trim() || "Reopened by clinician",
+    });
+    setSavingPhase(false);
+    if (ok) {
+      setReopeningTreatmentConfirm(null);
+      showToast(`Treatment "${treatment.name}" reopened at phase "${targetPhase}". History preserved.`, "success");
+    }
+  };
+
+  const handleSaveTreatmentPhase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPhaseTreatment || savingPhase) return;
+    if (isReceptionist) {
+      showToast("Only authorized clinical users can update treatment phases.", "error");
       return;
     }
 
-    const finalStage = (updatedDb?.stage as any) || dbStage;
-    const finalNotes = updatedDb?.notes || updatedNotes;
-
-    setTreatments(prev => prev.map(t => t.id === editingPhaseTreatment.id ? { ...t, stage: finalStage, notes: finalNotes } : t));
-
-    if (selectedTreatmentDetail && selectedTreatmentDetail.id === editingPhaseTreatment.id) {
-      setSelectedTreatmentDetail(prev => prev ? { ...prev, stage: finalStage, notes: finalNotes } : null);
+    // Never allow bypassing directly into Completed without confirmation guard
+    if (selectedPhaseStage === "Completed") {
+      openCompleteTreatmentConfirmation(editingPhaseTreatment);
+      return;
     }
 
+    const phaseNames = getTreatmentPhaseNames(editingPhaseTreatment.name);
+    const isFirstPhase = selectedPhaseStage === phaseNames[0];
+    const dbStage: "Planned" | "In Progress" = selectedPhaseStage === "Planned" || (isFirstPhase && editingPhaseTreatment.stage === "Planned")
+      ? "Planned"
+      : "In Progress";
+
+    setSavingPhase(true);
+    const ok = await persistTreatmentPhaseUpdate(editingPhaseTreatment, dbStage, selectedPhaseStage);
     setSavingPhase(false);
-    setEditingPhaseTreatment(null);
-    showToast("Treatment phase updated successfully.", "success");
+    if (ok) {
+      setEditingPhaseTreatment(null);
+      showToast("Treatment phase updated successfully.", "success");
+    }
   };
 
   const handleEditInvoice = (inv: InvoiceItem) => {
@@ -2972,6 +3610,9 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [showAddTreatmentModal, setShowAddTreatmentModal] = useState(false);
   const [newTrName, setNewTrName] = useState("");
   const [newTrTooth, setNewTrTooth] = useState("");
+  const [newTrTeeth, setNewTrTeeth] = useState<number[]>([]);
+  const [newTrDate, setNewTrDate] = useState("");
+  const [isSavingCustomTreatment, setIsSavingCustomTreatment] = useState(false);
   const [newTrDoctor, setNewTrDoctor] = useState("");
   const [newTrCost, setNewTrCost] = useState("");
   const [newTrDiagnosis, setNewTrDiagnosis] = useState("");
@@ -3085,12 +3726,13 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
 
   const getSavedTreatmentsForPatient = (pat?: Patient | null) => {
     if (!pat) return [];
-    return treatments.filter(
+    const matching = treatments.filter(
       t =>
         (t.patientId && pat.uuid && t.patientId === pat.uuid) ||
         (t.patientId && t.patientId === pat.id) ||
         (t.patient && pat.name && t.patient.trim().toLowerCase() === pat.name.trim().toLowerCase())
     );
+    return groupTreatmentsForDisplay(matching);
   };
 
   const handleAddTreatmentRow = () => {
@@ -3142,7 +3784,13 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       const trId = selectedVal.slice(6);
       const matchedTr = savedList.find(t => t.id === trId);
       if (matchedTr) {
-        const desc = `${matchedTr.name}${matchedTr.tooth ? ` (Tooth #${matchedTr.tooth})` : ""}`;
+        const teethList = getTreatmentTeethList(matchedTr);
+        const teethText = teethList.length > 1
+          ? ` (Teeth ${teethList.map(n => `#${n}`).join(", ")})`
+          : teethList.length === 1
+          ? ` (Tooth #${teethList[0]})`
+          : "";
+        const desc = `${matchedTr.name}${teethText}`;
         const savedCost = Number(matchedTr.cost ?? 0);
         setInvoiceTreatmentRows(prev =>
           prev.map(row => {
@@ -3765,13 +4413,15 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       // Also clean any clinical media state for this patient
       setPatientMedia(prev => prev.filter(m => m.patientId !== targetPat.id));
 
-      // 2. Remove dependent billing records for this patient
+      // 2. Remove dependent billing & prescription records for this patient (avoid orphaned rows)
       if (targetPat.uuid) {
         await supabase.from("billing").delete().eq("patient_id", targetPat.uuid);
+        await supabase.from("patient_prescriptions").delete().eq("patient_id", targetPat.uuid);
       }
       await supabase.from("billing").delete().eq("patient_name", targetPat.name);
+      await supabase.from("patient_prescriptions").delete().eq("patient_id", targetPat.id);
 
-      // 3. Delete patient from Supabase (Postgres FK cascades appointments, treatments, dental_chart, prescriptions, clinical_notes, patient_files)
+      // 3. Delete patient from Supabase (Postgres FK cascades appointments, treatments, dental_chart, clinical_notes, patient_files)
       let delError: any = null;
       if (targetPat.uuid) {
         const { error } = await supabase.from("patients").delete().eq("id", targetPat.uuid);
@@ -3798,8 +4448,9 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       // 5. Update local React state
       setPatients(prev => prev.filter(p => p.id !== targetPat.id && (!targetPat.uuid || p.uuid !== targetPat.uuid)));
       setAppointments(prev => prev.filter(a => a.patientId !== targetPat.id));
-      setTreatments(prev => prev.filter(t => t.patient !== targetPat.name));
+      setTreatments(prev => prev.filter(t => t.patient !== targetPat.name && (!targetPat.uuid || t.patientId !== targetPat.uuid)));
       setInvoices(prev => prev.filter(inv => inv.patientId !== targetPat.id && inv.patientName !== targetPat.name));
+      setPatientPrescriptionsList(prev => prev.filter(pr => pr.patient_id !== targetPat.id && (!targetPat.uuid || pr.patient_id !== targetPat.uuid)));
 
       if (selectedPatientId === targetPat.id) {
         setSelectedPatientId(null);
@@ -4117,6 +4768,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
 
   const handleSaveCustomTreatment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingCustomTreatment) return;
     if (!newTrName.trim()) {
       showToast("Treatment name is required.", "error");
       return;
@@ -4124,155 +4776,218 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const patientItem = patients.find(p => p.id === selectedPatientId);
     if (!patientItem) return;
 
-    const toothNum = Number(newTrTooth) || undefined;
+    const legacySingleToothIdx = Number(newTrTooth) || undefined;
+    const legacySingleFdi = legacySingleToothIdx
+      ? (ALL_TEETH.find(t => t.index === legacySingleToothIdx || t.fdi === legacySingleToothIdx)?.fdi || legacySingleToothIdx)
+      : undefined;
+    const teethFdiList = Array.from(
+      new Set([
+        ...newTrTeeth,
+        ...(legacySingleFdi ? [legacySingleFdi] : []),
+      ])
+    ).filter(n => Number.isFinite(n)).sort((a, b) => a - b);
+
     const costAmt = Number(newTrCost) || 0;
+    const perToothCost = teethFdiList.length > 0 ? Math.round((costAmt / teethFdiList.length) * 100) / 100 : costAmt;
+    const toothDetails: TreatmentToothDetail[] = teethFdiList.map(fdi => ({
+      tooth: fdi,
+      cost: perToothCost,
+      stage: newTrStatus,
+      notes: "",
+    }));
 
-    if (toothNum) {
-      const parsed = parseTreatmentEntry(newTrName);
-      const entryFormatted = buildTreatmentEntryString(parsed.category, parsed.subTreatment, newTrStatus);
-      const updatedChart = {
-        ...(patientItem.dentalChart || {}),
-        [toothNum]: entryFormatted
-      };
+    setIsSavingCustomTreatment(true);
+    try {
+      if (teethFdiList.length > 0) {
+        const parsed = parseTreatmentEntry(newTrName);
+        const entryFormatted = buildTreatmentEntryString(parsed.category, parsed.subTreatment, newTrStatus);
+        const updatedChart = { ...(patientItem.dentalChart || {}) };
+        teethFdiList.forEach(fdi => {
+          const chartKey = ALL_TEETH.find(t => t.fdi === fdi)?.index ?? fdi;
+          const existingList = parseToothTreatments(updatedChart[chartKey]);
+          if (!existingList.some(item => item.toLowerCase() === entryFormatted.toLowerCase())) {
+            updatedChart[chartKey] = [...existingList, entryFormatted].join(" | ");
+          }
+        });
 
-      const { error: patChartErr } = await supabase
-        .from("patients")
-        .update({ dental_chart: updatedChart })
-        .eq("patient_id", selectedPatientId);
+        const { error: patChartErr } = await supabase
+          .from("patients")
+          .update({ dental_chart: updatedChart })
+          .eq("patient_id", selectedPatientId);
 
-      if (patChartErr) {
-        showToast("Failed to save custom treatment to database.", "error");
+        if (patChartErr) {
+          showToast("Failed to save custom treatment to database.", "error");
+          return;
+        }
+
+        setPatients(prev => prev.map(p => {
+          if (p.id === selectedPatientId) {
+            return {
+              ...p,
+              dentalChart: updatedChart
+            };
+          }
+          return p;
+        }));
+        setEditTreatmentAdvised(formatTreatmentAdvisedFromChart(updatedChart));
+      }
+
+      // Resolve patient database UUID
+      let patientUuid = patientItem.uuid;
+      if (!patientUuid) {
+        const { data: dbPat } = await supabase
+          .from("patients")
+          .select("id")
+          .eq("patient_id", selectedPatientId)
+          .maybeSingle();
+        if (dbPat) {
+          patientUuid = dbPat.id;
+        }
+      }
+
+      if (!patientUuid) {
+        showToast("Failed to resolve patient database record.", "error");
         return;
       }
 
-      setPatients(prev => prev.map(p => {
-        if (p.id === selectedPatientId) {
-          return {
-            ...p,
-            dentalChart: updatedChart
-          };
-        }
-        return p;
-      }));
-    }
+      const doctorName = newTrDoctor || (doctors[0]?.name || "");
+      const doctorObj = doctors.find(d => d.name === doctorName);
+      const doctorUuid = doctorObj?.id || null;
 
-    // Resolve patient database UUID
-    let patientUuid = patientItem.uuid;
-    if (!patientUuid) {
-      const { data: dbPat } = await supabase
-        .from("patients")
-        .select("id")
-        .eq("patient_id", selectedPatientId)
-        .maybeSingle();
-      if (dbPat) {
-        patientUuid = dbPat.id;
-      }
-    }
+      const parsedNewTr = parseTreatmentEntry(newTrName.trim(), treatmentCategories);
+      const treatDateDb = newTrDate || getTodayKolkataDbDate();
+      const todayDb = getTodayKolkataDbDate();
+      const sessionId = generateSessionUuid();
+      const isInitiallyCompleted = newTrStatus === "Completed";
 
-    if (!patientUuid) {
-      showToast("Failed to resolve patient database record.", "error");
-      return;
-    }
+      const builtNotes = buildTreatmentPhaseNotes({
+        existingNotes: newTrNotes.trim(),
+        phaseTitle: isInitiallyCompleted ? "Completed" : undefined,
+        completedDate: isInitiallyCompleted ? todayDb : null,
+        sessionId,
+        toothDetails,
+      });
 
-    const doctorName = newTrDoctor || (doctors[0]?.name || "");
-    const doctorObj = doctors.find(d => d.name === doctorName);
-    const doctorUuid = doctorObj?.id || null;
-
-    const parsedNewTr = parseTreatmentEntry(newTrName.trim(), treatmentCategories);
-    const dbInsertRow = {
-      patient_id: patientUuid,
-      doctor_id: doctorUuid,
-      name: newTrName.trim(),
-      category: parsedNewTr.category || null,
-      stage: newTrStatus,
-      tooth_number: toothNum || null,
-      cost: costAmt,
-      diagnosis: newTrDiagnosis.trim() || null,
-      notes: newTrNotes.trim() || null,
-      treatment_date: getTodayKolkataDbDate()
-    };
-
-    const { data: insertedTreatment, error: treatInsErr } = await supabase
-      .from("treatments")
-      .insert(dbInsertRow)
-      .select()
-      .single();
-
-    if (treatInsErr || !insertedTreatment) {
-      console.error("Failed to insert custom treatment into database:", treatInsErr?.message, treatInsErr?.code);
-      showToast(treatInsErr?.message || "Failed to save treatment to database.", "error");
-      return;
-    }
-
-    const savedCost = insertedTreatment.cost !== null && insertedTreatment.cost !== undefined
-      ? Number(insertedTreatment.cost)
-      : costAmt;
-
-    const newTreatment: TreatmentItem = {
-      id: insertedTreatment.id,
-      patientId: insertedTreatment.patient_id || patientUuid,
-      name: insertedTreatment.name,
-      patient: patientItem.name,
-      doctor: doctorName,
-      stage: (insertedTreatment.stage as any) || newTrStatus,
-      notes: insertedTreatment.notes || "",
-      nextVisit: "",
-      prescription: "",
-      tooth: insertedTreatment.tooth_number || undefined,
-      cost: savedCost,
-      diagnosis: insertedTreatment.diagnosis || undefined,
-      date: convertToUiDate(insertedTreatment.treatment_date)
-    };
-
-    setTreatments(prev => [newTreatment, ...prev]);
-
-    if (newTrStatus === "Completed" && costAmt > 0) {
-      const newInvId = getNextInvoiceId();
-      const subtotal = costAmt;
-      const total = subtotal;
-
-      const newInvoice: InvoiceItem = {
-        id: newInvId,
-        patientId: patientItem.id,
-        patientUuid: patientUuid,
-        patientName: patientItem.name,
-        doctor: newTrDoctor || (doctors[0]?.name || ""),
-        treatment: newTrName.trim(),
-        items: [{ description: `${newTrName.trim()}${toothNum ? ' on Tooth #' + toothNum : ''}`, quantity: 1, unitPrice: costAmt, amount: costAmt, treatmentId: insertedTreatment.id }],
-        discount: 0,
-        tax: 0,
-        subtotal,
-        total,
-        paidAmount: 0,
-        status: "Pending",
-        paymentDate: getTodayKolkataDbDate(),
-        paymentLogs: []
+      const dbInsertRow: Record<string, any> = {
+        patient_id: patientUuid,
+        doctor_id: doctorUuid,
+        name: newTrName.trim(),
+        category: parsedNewTr.category || null,
+        stage: newTrStatus,
+        status: isInitiallyCompleted ? "Completed" : "Active",
+        tooth_number: teethFdiList[0] || null,
+        cost: costAmt,
+        diagnosis: newTrDiagnosis.trim() || null,
+        notes: builtNotes || null,
+        treatment_date: treatDateDb
       };
-      const billSave = await insertBillingRecord(newInvoice);
-      if (billSave.ok && billSave.invoice) {
-        setInvoices(prev => [billSave.invoice!, ...prev]);
-      } else {
-        showToast(billSave.error || "Treatment saved, but failed to auto-generate invoice.", "error");
+      if (isInitiallyCompleted && hasTreatmentCompletionColsRef.current) {
+        dbInsertRow.completion_date = todayDb;
+        dbInsertRow.completed_at = new Date().toISOString();
       }
+      if (hasTreatmentGroupColsRef.current) {
+        dbInsertRow.treatment_group_id = sessionId;
+        dbInsertRow.teeth_numbers = teethFdiList;
+        dbInsertRow.tooth_details = toothDetails;
+      }
+
+      const { data: insertedTreatment, error: treatInsErr } = await supabase
+        .from("treatments")
+        .insert(dbInsertRow)
+        .select()
+        .single();
+
+      if (treatInsErr || !insertedTreatment) {
+        console.error("Failed to insert custom treatment into database:", treatInsErr?.message, treatInsErr?.code);
+        showToast(treatInsErr?.message || "Failed to save treatment to database.", "error");
+        return;
+      }
+
+      const savedCost = insertedTreatment.cost !== null && insertedTreatment.cost !== undefined
+        ? Number(insertedTreatment.cost)
+        : costAmt;
+
+      const newTreatment: TreatmentItem = {
+        id: insertedTreatment.id,
+        patientId: insertedTreatment.patient_id || patientUuid,
+        name: insertedTreatment.name,
+        patient: patientItem.name,
+        doctor: doctorName,
+        stage: (insertedTreatment.stage as any) || newTrStatus,
+        notes: insertedTreatment.notes || "",
+        nextVisit: "",
+        prescription: "",
+        tooth: teethFdiList[0] || insertedTreatment.tooth_number || undefined,
+        teeth: teethFdiList,
+        toothDetails: toothDetails.length > 0 ? toothDetails : undefined,
+        treatmentGroupId: sessionId,
+        createdAt: insertedTreatment.created_at || new Date().toISOString(),
+        cost: savedCost,
+        diagnosis: insertedTreatment.diagnosis || undefined,
+        date: convertToUiDate(insertedTreatment.treatment_date || treatDateDb),
+        completionDate: isInitiallyCompleted ? convertToUiDate(todayDb) : undefined,
+        completedAt: isInitiallyCompleted ? todayDb : undefined,
+      };
+
+      setTreatments(prev => [newTreatment, ...prev]);
+
+      if (newTrStatus === "Completed" && costAmt > 0) {
+        const newInvId = getNextInvoiceId();
+        const subtotal = costAmt;
+        const total = subtotal;
+        const teethSummary = teethFdiList.length > 1
+          ? ` (Teeth ${teethFdiList.map(n => `#${n}`).join(", ")})`
+          : teethFdiList.length === 1
+          ? ` (Tooth #${teethFdiList[0]})`
+          : "";
+
+        const newInvoice: InvoiceItem = {
+          id: newInvId,
+          patientId: patientItem.id,
+          patientUuid: patientUuid,
+          patientName: patientItem.name,
+          doctor: newTrDoctor || (doctors[0]?.name || ""),
+          treatment: newTrName.trim(),
+          items: [{ description: `${newTrName.trim()}${teethSummary}`, quantity: 1, unitPrice: costAmt, amount: costAmt, treatmentId: insertedTreatment.id }],
+          discount: 0,
+          tax: 0,
+          subtotal,
+          total,
+          paidAmount: 0,
+          status: "Pending",
+          paymentDate: getTodayKolkataDbDate(),
+          paymentLogs: []
+        };
+        const billSave = await insertBillingRecord(newInvoice);
+        if (billSave.ok && billSave.invoice) {
+          setInvoices(prev => [billSave.invoice!, ...prev]);
+        } else {
+          showToast(billSave.error || "Treatment saved, but failed to auto-generate invoice.", "error");
+        }
+      }
+
+      setActivities(prev => [{
+        id: `act-${Date.now()}`,
+        type: "Treatment",
+        msg: `New treatment "${getTreatmentDisplayTitle(newTreatment)}" logged for ${patientItem.name}.`,
+        time: "Just now"
+      }, ...prev]);
+
+      setShowAddTreatmentModal(false);
+      setNewTrName("");
+      setNewTrTooth("");
+      setNewTrTeeth([]);
+      setNewTrDate("");
+      setNewTrCost("");
+      setNewTrDiagnosis("");
+      setNewTrNotes("");
+      setNewTrStatus("Planned");
+      setNewTrApptLink("");
+
+      showToast("Treatment added successfully.", "success");
+    } finally {
+      setIsSavingCustomTreatment(false);
     }
-
-    setActivities(prev => [{
-      id: `act-${Date.now()}`,
-      type: "Treatment",
-      msg: `New treatment "${newTrName.trim()}" logged for ${patientItem.name}.`,
-      time: "Just now"
-    }, ...prev]);
-
-    setShowAddTreatmentModal(false);
-    setNewTrName("");
-    setNewTrTooth("");
-    setNewTrCost("");
-    setNewTrDiagnosis("");
-    setNewTrNotes("");
-    setNewTrStatus("Planned");
-    setNewTrApptLink("");
-
-    showToast("Treatment added successfully.", "success");
   };
 
   const handleSavePatientAppt = async (e: React.FormEvent) => {
@@ -6776,7 +7491,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       age: insertedPat.age,
       gender: insertedPat.gender,
       address: insertedPat.address || "Bengaluru",
-      visit: insertedPat.visit || dynamicTodayUiDate,
+      visit: insertedPat.visit || "",
       medicalNotes: insertedPat.medical_notes || "None",
       balance: insertedPat.balance || "₹0",
       status: insertedPat.status || "Active",
@@ -7002,7 +7717,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         age: parsedAge,
         gender: patientData.gender,
         address: patientData.address || "Bengaluru",
-        visit: dynamicTodayUiDate,
+        visit: "",
         medical_notes: patientData.medicalNotes || "None",
         balance: "₹0",
         status: "Active",
@@ -7032,7 +7747,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       age: insertedPat.age,
       gender: insertedPat.gender,
       address: insertedPat.address || "Bengaluru",
-      visit: insertedPat.visit || dynamicTodayUiDate,
+      visit: insertedPat.visit || "",
       medicalNotes: insertedPat.medical_notes || "None",
       balance: insertedPat.balance || "₹0",
       status: insertedPat.status || "Active",
@@ -9819,52 +10534,90 @@ ${clinicName}`;
           const treatDateVal = chartDate || getTodayKolkataDbDate();
           const procedureDisplayName = effectiveSub ? `${effectiveCategory} — ${effectiveSub}` : effectiveCategory;
 
-          const dbInsertRows = targetTeeth.map(tIdx => {
-            const toothObj = ALL_TEETH.find(t => t.index === tIdx);
-            const fdi = toothObj?.fdi || tIdx;
-            return {
-              patient_id: patientUuid,
-              doctor_id: doctorObj?.id || null,
-              name: procedureDisplayName,
-              category: effectiveCategory,
-              stage: chartStatus,
-              notes: chartNotes.trim() || null,
-              diagnosis: chartDiagnosis.trim() || null,
-              tooth_number: fdi,
-              cost: treatCostVal,
-              treatment_date: treatDateVal
-            };
+          const fdiTeethList = Array.from(
+            new Set(
+              targetTeeth.map(tIdx => {
+                const toothObj = ALL_TEETH.find(t => t.index === tIdx);
+                return toothObj?.fdi || tIdx;
+              })
+            )
+          ).sort((a, b) => a - b);
+
+          const totalGroupCost = treatCostVal * Math.max(1, fdiTeethList.length);
+          const sessionId = generateSessionUuid();
+          const isChartCompleted = chartStatus === "Completed";
+          const toothDetails: TreatmentToothDetail[] = fdiTeethList.map(fdi => ({
+            tooth: fdi,
+            cost: treatCostVal,
+            stage: chartStatus,
+            notes: chartNotes.trim() || "",
+          }));
+
+          const builtNotes = buildTreatmentPhaseNotes({
+            existingNotes: chartNotes.trim() || null,
+            phaseTitle: isChartCompleted ? "Completed" : undefined,
+            completedDate: isChartCompleted ? treatDateVal : null,
+            sessionId,
+            toothDetails,
           });
 
-          const { data: insertedTreats, error: treatInsErr } = await supabase
-            .from("treatments")
-            .insert(dbInsertRows)
-            .select();
+          const dbInsertRow: Record<string, any> = {
+            patient_id: patientUuid,
+            doctor_id: doctorObj?.id || null,
+            name: procedureDisplayName,
+            category: effectiveCategory,
+            stage: chartStatus,
+            status: isChartCompleted ? "Completed" : "Active",
+            notes: builtNotes || null,
+            diagnosis: chartDiagnosis.trim() || null,
+            tooth_number: fdiTeethList[0] || null,
+            cost: totalGroupCost,
+            treatment_date: treatDateVal
+          };
+          if (isChartCompleted && hasTreatmentCompletionColsRef.current) {
+            dbInsertRow.completion_date = treatDateVal;
+            dbInsertRow.completed_at = new Date().toISOString();
+          }
+          if (hasTreatmentGroupColsRef.current) {
+            dbInsertRow.treatment_group_id = sessionId;
+            dbInsertRow.teeth_numbers = fdiTeethList;
+            dbInsertRow.tooth_details = toothDetails;
+          }
 
-          if (treatInsErr || !insertedTreats || insertedTreats.length === 0) {
+          const { data: insertedTreat, error: treatInsErr } = await supabase
+            .from("treatments")
+            .insert(dbInsertRow)
+            .select()
+            .single();
+
+          if (treatInsErr || !insertedTreat) {
             console.error("Failed to save tooth treatment to treatments table:", treatInsErr?.message, treatInsErr?.code);
             showToast(treatInsErr?.message || "Failed to save treatment to database.", "error");
             return;
           }
 
-          const newTreatItems: TreatmentItem[] = insertedTreats.map((row: any) => ({
-            id: row.id,
-            patientId: row.patient_id || patientUuid,
-            name: row.name,
-            category: row.category || effectiveCategory,
-            subTreatment: effectiveSub,
+          const newGroupedTreat: TreatmentItem = {
+            id: insertedTreat.id,
+            patientId: insertedTreat.patient_id || patientUuid,
+            name: insertedTreat.name,
             patient: patientItem.name,
-            doctor: chartDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-            stage: (row.stage === "Completed" || row.stage === "In Progress") ? row.stage : "Planned",
-            notes: row.notes || "",
+            doctor: effectiveChartDoctor,
+            stage: (insertedTreat.stage === "Completed" || insertedTreat.stage === "In Progress") ? insertedTreat.stage : "Planned",
+            notes: insertedTreat.notes || "",
             nextVisit: "",
             prescription: "",
-            tooth: row.tooth_number || undefined,
-            cost: row.cost !== null && row.cost !== undefined ? Number(row.cost) : treatCostVal,
-            diagnosis: row.diagnosis || undefined,
-            date: row.treatment_date ? convertToUiDate(row.treatment_date) : convertToUiDate(treatDateVal)
-          }));
-          setTreatments(prev => [...newTreatItems, ...prev]);
+            tooth: fdiTeethList[0] || insertedTreat.tooth_number || undefined,
+            teeth: fdiTeethList,
+            toothDetails,
+            treatmentGroupId: sessionId,
+            createdAt: insertedTreat.created_at || new Date().toISOString(),
+            cost: insertedTreat.cost !== null && insertedTreat.cost !== undefined ? Number(insertedTreat.cost) : totalGroupCost,
+            diagnosis: insertedTreat.diagnosis || undefined,
+            date: insertedTreat.treatment_date ? convertToUiDate(insertedTreat.treatment_date) : convertToUiDate(treatDateVal),
+            completionDate: isChartCompleted ? convertToUiDate(treatDateVal) : undefined,
+            completedAt: isChartCompleted ? treatDateVal : undefined,
+          };
+          setTreatments(prev => [newGroupedTreat, ...prev]);
 
           const teethLabel = targetTeeth.map(tIdx => {
             const toothObj = ALL_TEETH.find(t => t.index === tIdx);
@@ -9941,7 +10694,40 @@ ${clinicName}`;
               </div>
               <div>
                 <span className="text-[11px] font-bold text-slate-405 block uppercase">Status</span>
-                <span className="bg-emerald-50 text-emerald-700 px-2.5 py-0.5 rounded-full font-bold text-[11px] inline-block">{patientItem.status}</span>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full font-bold text-[11px] inline-flex items-center gap-1.5 border ${
+                      patientItem.status === "Active"
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/50"
+                        : "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        patientItem.status === "Active" ? "bg-emerald-500" : "bg-slate-400"
+                      }`}
+                    />
+                    {patientItem.status}
+                  </span>
+                  {(isOwner || isReceptionist) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPatientStatusConfirmTarget({
+                          patient: patientItem,
+                          nextStatus: patientItem.status === "Active" ? "Inactive" : "Active",
+                        })
+                      }
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        patientItem.status === "Active"
+                          ? "border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          : "border-emerald-200 text-emerald-700 bg-emerald-50/70 hover:bg-emerald-100 dark:border-emerald-800 dark:text-emerald-300 dark:bg-emerald-950/40"
+                      }`}
+                    >
+                      {patientItem.status === "Active" ? "Deactivate" : "Activate"}
+                    </button>
+                  )}
+                </div>
               </div>
               {isOwner && (
                 <Button
@@ -11024,6 +11810,9 @@ ${clinicName}`;
                     {!isReceptionist && (
                       <Button
                         onClick={() => {
+                          setNewTrTeeth([]);
+                          setNewTrTooth("");
+                          setNewTrDate(getTodayKolkataDbDate());
                           setShowAddTreatmentModal(true);
                           setNewTrDoctor(doctors[0]?.name || "");
                         }}
@@ -11051,23 +11840,42 @@ ${clinicName}`;
                         {(() => {
                           const patientTreatmentsList = getSavedTreatmentsForPatient(patientItem);
                           return patientTreatmentsList.length > 0 ? (
-                            patientTreatmentsList.map((tr) => (
+                            patientTreatmentsList.map((tr) => {
+                              const trTeeth = getTreatmentTeethList(tr);
+                              const teethLabel = trTeeth.length > 0 ? trTeeth.map(t => `#${t}`).join(", ") : "-";
+                              return (
                               <tr key={tr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
                                 <td className="py-3 text-slate-500 font-normal">{tr.date || tr.nextVisit || dynamicTodayUiDate}</td>
-                                <td className="py-3 font-bold text-slate-900 dark:text-white">{tr.name}</td>
-                                <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.tooth ? `#${tr.tooth}` : "-"}</td>
+                                <td className="py-3 font-bold text-slate-900 dark:text-white">{getTreatmentDisplayTitle(tr)}</td>
+                                <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{teethLabel}</td>
                                 <td className="py-3 text-slate-600 dark:text-slate-400 font-medium">{tr.doctor || "Doctor"}</td>
                                 <td className="py-3">
-                                  <span className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase ${
-                                    tr.stage === "Completed" ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40" :
-                                    tr.stage === "In Progress" ? "bg-blue-100 text-blue-800 dark:bg-blue-955/40" :
-                                    "bg-slate-100 text-slate-800 dark:bg-slate-900/40"
+                                  <span className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase inline-flex items-center gap-1 ${
+                                    tr.stage === "Completed" ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300" :
+                                    tr.stage === "In Progress" ? "bg-blue-100 text-blue-800 dark:bg-blue-955/40 dark:text-blue-300" :
+                                    "bg-slate-100 text-slate-800 dark:bg-slate-900/40 dark:text-slate-300"
                                   }`}>
-                                    {tr.stage}
+                                    {tr.stage === "Completed" ? "✓ Completed" : tr.stage}
                                   </span>
+                                  {tr.stage === "Completed" && tr.completionDate && (
+                                    <span className="block text-[10px] text-emerald-600 dark:text-emerald-400 font-medium mt-0.5">
+                                      Completed: {tr.completionDate}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="py-3 font-bold">{formatCurrencyINR(tr.cost)}</td>
-                                <td className="py-3 text-right space-x-3">
+                                <td className="py-3 text-right space-x-3 whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedPatientId(null);
+                                      setActiveTab("Treatments");
+                                      setSelectedTreatmentDetail(tr);
+                                    }}
+                                    className="text-indigo-600 hover:underline font-bold cursor-pointer"
+                                  >
+                                    Progress
+                                  </button>
                                   {!isReceptionist && (
                                     <>
                                       <button
@@ -11075,13 +11883,13 @@ ${clinicName}`;
                                         onClick={() => {
                                           setEditingPatientTreatment(tr);
                                           setEditTrName(tr.name || "");
-                                          setEditTrTooth(tr.tooth ? String(tr.tooth) : "");
+                                          setEditTrTooth(trTeeth[0] ? String(trTeeth[0]) : "");
                                           setEditTrDoctor(tr.doctor || doctors[0]?.name || "");
                                           setEditTrCost(tr.cost !== undefined && tr.cost !== null ? String(tr.cost) : "0");
                                           setEditTrStatus(tr.stage || "Planned");
                                           setEditTrDate(tr.date ? formatUiDateToDb(tr.date) : getTodayKolkataDbDate());
                                           setEditTrDiagnosis(tr.diagnosis || "");
-                                          setEditTrNotes(tr.notes || "");
+                                          setEditTrNotes(parseTreatmentPhaseMetadata(tr.notes).cleanNotes);
                                         }}
                                         className="text-blue-600 hover:underline font-bold cursor-pointer"
                                       >
@@ -11090,28 +11898,35 @@ ${clinicName}`;
                                       <button
                                         type="button"
                                         onClick={async () => {
-                                          if (tr.id && !tr.id.startsWith("tr-")) {
-                                            const { error: delErr } = await supabase
-                                              .from("treatments")
-                                              .delete()
-                                              .eq("id", tr.id);
+                                          const memberIds = getTreatmentMemberIds(tr).filter(id => id && !id.startsWith("tr-"));
+                                          if (memberIds.length > 0) {
+                                            const { error: delErr } = memberIds.length > 1
+                                              ? await supabase.from("treatments").delete().in("id", memberIds)
+                                              : await supabase.from("treatments").delete().eq("id", memberIds[0]);
                                             if (delErr) {
                                               showToast(delErr.message || "Failed to delete treatment from database.", "error");
                                               return;
                                             }
                                           }
-                                          if (tr.tooth) {
-                                            const toothObj = ALL_TEETH.find(t => t.fdi === tr.tooth || t.index === tr.tooth);
-                                            const toothIdx = toothObj?.index;
-                                            if (toothIdx !== undefined && patientItem.dentalChart && patientItem.dentalChart[toothIdx]) {
-                                              const currentChart = { ...patientItem.dentalChart };
-                                              const list = parseToothTreatments(currentChart[toothIdx]);
-                                              const filtered = list.filter(item => !item.toLowerCase().startsWith(tr.name.toLowerCase()));
-                                              if (filtered.length === 0) {
-                                                delete currentChart[toothIdx];
-                                              } else {
-                                                currentChart[toothIdx] = filtered.join(" | ");
+                                          const teethToRemove = getTreatmentTeethList(tr);
+                                          if (teethToRemove.length > 0 && patientItem.dentalChart) {
+                                            const currentChart = { ...patientItem.dentalChart };
+                                            let chartChanged = false;
+                                            teethToRemove.forEach(toothFdi => {
+                                              const toothObj = ALL_TEETH.find(t => t.fdi === toothFdi || t.index === toothFdi);
+                                              const toothIdx = toothObj?.index;
+                                              if (toothIdx !== undefined && currentChart[toothIdx]) {
+                                                const list = parseToothTreatments(currentChart[toothIdx]);
+                                                const filtered = list.filter(item => !item.toLowerCase().startsWith(tr.name.toLowerCase()));
+                                                if (filtered.length !== list.length) chartChanged = true;
+                                                if (filtered.length === 0) {
+                                                  delete currentChart[toothIdx];
+                                                } else {
+                                                  currentChart[toothIdx] = filtered.join(" | ");
+                                                }
                                               }
+                                            });
+                                            if (chartChanged) {
                                               await supabase
                                                 .from("patients")
                                                 .update({ dental_chart: currentChart })
@@ -11121,7 +11936,8 @@ ${clinicName}`;
                                               setEditTreatmentAdvised(formatTreatmentAdvisedFromChart(currentChart));
                                             }
                                           }
-                                          setTreatments(prev => prev.filter(t => t.id !== tr.id));
+                                          const idSet = new Set(getTreatmentMemberIds(tr));
+                                          setTreatments(prev => prev.filter(t => !idSet.has(t.id)));
                                           showToast("Treatment history log removed.", "success");
                                         }}
                                         className="text-red-500 hover:text-red-750 font-bold cursor-pointer"
@@ -11132,7 +11948,8 @@ ${clinicName}`;
                                   )}
                                 </td>
                               </tr>
-                            ))
+                              );
+                            })
                           ) : (
                             <tr>
                               <td colSpan={7} className="py-4 text-slate-400 text-center">No treatment history logged.</td>
@@ -11182,19 +11999,89 @@ ${clinicName}`;
                             })}
                           </select>
                         </div>
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <Label>
+                              Teeth Involved (Optional — Multi-select)
+                            </Label>
+                            {newTrTeeth.length > 0 && (
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                                  {newTrTeeth.length} Selected ({newTrTeeth.map(n => `#${n}`).join(", ")})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setNewTrTeeth([])}
+                                  className="text-[11px] text-slate-400 hover:text-slate-600 underline cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-2">
+                            <div className="grid grid-cols-8 gap-1">
+                              {ALL_TEETH.slice(0, 16).map(t => {
+                                const selected = newTrTeeth.includes(t.fdi);
+                                return (
+                                  <button
+                                    key={t.fdi}
+                                    type="button"
+                                    onClick={() => {
+                                      setNewTrTeeth(prev =>
+                                        prev.includes(t.fdi)
+                                          ? prev.filter(x => x !== t.fdi)
+                                          : [...prev, t.fdi].sort((a, b) => a - b)
+                                      );
+                                    }}
+                                    className={`py-1 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+                                      selected
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-blue-400"
+                                    }`}
+                                    title={`Upper Tooth #${t.fdi}`}
+                                  >
+                                    {t.fdi}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="grid grid-cols-8 gap-1">
+                              {ALL_TEETH.slice(16, 32).map(t => {
+                                const selected = newTrTeeth.includes(t.fdi);
+                                return (
+                                  <button
+                                    key={t.fdi}
+                                    type="button"
+                                    onClick={() => {
+                                      setNewTrTeeth(prev =>
+                                        prev.includes(t.fdi)
+                                          ? prev.filter(x => x !== t.fdi)
+                                          : [...prev, t.fdi].sort((a, b) => a - b)
+                                      );
+                                    }}
+                                    className={`py-1 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+                                      selected
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-blue-400"
+                                    }`}
+                                    title={`Lower Tooth #${t.fdi}`}
+                                  >
+                                    {t.fdi}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
                         <div className="grid grid-cols-2 gap-4">
                           <div>
-                            <Label>Tooth Index (Optional)</Label>
-                            <select
-                              className="flex h-9 w-full rounded-md border border-slate-200 bg-transparent px-3 py-1 text-xs focus:outline-none dark:border-slate-800 dark:bg-slate-900"
-                              value={newTrTooth}
-                              onChange={e => setNewTrTooth(e.target.value)}
-                            >
-                              <option value="">-- General / None --</option>
-                              {ALL_TEETH.map(t => (
-                                <option key={t.fdi} value={t.index}>Tooth #{t.fdi}</option>
-                              ))}
-                            </select>
+                            <Label>Visit / Treatment Date</Label>
+                            <Input
+                              type="date"
+                              value={newTrDate || getTodayKolkataDbDate()}
+                              onChange={e => setNewTrDate(e.target.value)}
+                            />
                           </div>
                           <div>
                             <Label>Doctor Assigned</Label>
@@ -11212,7 +12099,7 @@ ${clinicName}`;
                         <div className="grid grid-cols-2 gap-4">
                           <div>
                             <Label>Procedure Cost (₹)</Label>
-                            <Input type="number" value={newTrCost} onChange={e => setNewTrCost(e.target.value)} />
+                            <Input type="number" value={newTrCost} onChange={e => setNewTrCost(e.target.value)} placeholder="Total treatment cost" />
                           </div>
                           <div>
                             <Label>Treatment Status</Label>
@@ -11239,8 +12126,8 @@ ${clinicName}`;
                           <Button type="button" onClick={() => setShowAddTreatmentModal(false)} className="h-9 px-4 rounded border font-semibold hover:bg-slate-50 dark:hover:bg-slate-800">
                             Cancel
                           </Button>
-                          <Button type="submit" className="h-9 px-4 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold">
-                            Save
+                          <Button type="submit" disabled={isSavingCustomTreatment} className="h-9 px-4 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold">
+                            {isSavingCustomTreatment ? "Saving..." : "Save"}
                           </Button>
                         </div>
                       </form>
@@ -11593,11 +12480,15 @@ ${clinicName}`;
                                             <option value="">-- Select Saved Treatment or Catalogue --</option>
                                             {getSavedTreatmentsForPatient(currentPat).length > 0 && (
                                               <optgroup label="Patient's Saved Treatments">
-                                                {getSavedTreatmentsForPatient(currentPat).map((tr) => (
-                                                  <option key={tr.id} value={`__tr__${tr.id}`}>
-                                                    {tr.name}{tr.tooth ? ` (#${tr.tooth})` : ""} — {formatCurrencyINR(tr.cost)}
-                                                  </option>
-                                                ))}
+                                                {getSavedTreatmentsForPatient(currentPat).map((tr) => {
+                                                  const trTeeth = getTreatmentTeethList(tr);
+                                                  const trLabel = trTeeth.length > 0 ? ` (${trTeeth.map(n => `#${n}`).join(", ")})` : "";
+                                                  return (
+                                                    <option key={tr.id} value={`__tr__${tr.id}`}>
+                                                      {tr.name}{trLabel} — {formatCurrencyINR(tr.cost)}
+                                                    </option>
+                                                  );
+                                                })}
                                               </optgroup>
                                             )}
                                             {TREATMENT_CATEGORIES.map((cat) => (
@@ -13655,14 +14546,38 @@ ${clinicName}`;
         {activeSubTab === "All Patients" && (
           <>
             <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs flex flex-col md:flex-row justify-between items-center gap-4">
-              <div className="flex items-center gap-2 max-w-xs w-full">
-                <Search className="h-4 w-4 text-slate-400 shrink-0" />
-                <input
-                  placeholder="Filter directory by name, ID, or mobile number..."
-                  value={patientsDirectoryQuery}
-                  onChange={(e) => setPatientsDirectoryQuery(e.target.value)}
-                  className="w-full text-xs font-semibold outline-none bg-transparent dark:text-slate-200"
-                />
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full md:w-auto">
+                <div className="flex items-center gap-2 max-w-xs w-full">
+                  <Search className="h-4 w-4 text-slate-400 shrink-0" />
+                  <input
+                    placeholder="Filter directory by name, ID, or mobile number..."
+                    value={patientsDirectoryQuery}
+                    onChange={(e) => setPatientsDirectoryQuery(e.target.value)}
+                    className="w-full text-xs font-semibold outline-none bg-transparent dark:text-slate-200"
+                  />
+                </div>
+                <div className="flex items-center gap-1 bg-slate-100/80 dark:bg-slate-900 p-1 rounded-lg border border-slate-200/70 dark:border-slate-800 shrink-0">
+                  {(["All", "Active", "Inactive"] as const).map((statusOpt) => {
+                    const count = statusOpt === "All"
+                      ? patients.length
+                      : patients.filter(p => p.status === statusOpt).length;
+                    const selected = patientsStatusFilter === statusOpt;
+                    return (
+                      <button
+                        key={statusOpt}
+                        type="button"
+                        onClick={() => setPatientsStatusFilter(statusOpt)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                          selected
+                            ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs"
+                            : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                        }`}
+                      >
+                        {statusOpt} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
               <div className="flex gap-3 shrink-0">
                 <Button onClick={() => setActiveSubTab("Add Patient")} className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs h-9 rounded-lg px-4">
@@ -13671,62 +14586,95 @@ ${clinicName}`;
               </div>
             </div>
           <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xs overflow-x-auto scrollbar-thin">
-            <table className="w-full min-w-[760px] text-left border-collapse text-xs font-semibold">
+            <table className="w-full text-left border-collapse text-xs font-semibold">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-450 uppercase tracking-wider font-bold">
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[170px]">Patient Name</th>
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[140px]">Phone</th>
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[120px]">Age</th>
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[110px]">Last Visit</th>
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[100px]">Balance</th>
-                  <th className="py-3 px-3 whitespace-nowrap min-w-[100px]">Status</th>
-                  <th className="py-3 px-3 whitespace-nowrap text-center min-w-[120px]">Action</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Patient ID</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Patient Name</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Phone Number</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Last Visit</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Status</th>
+                  <th className="py-3 px-3 whitespace-nowrap text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-900 text-slate-705">
                 {patients
                   .filter(pat => {
+                    if (patientsStatusFilter !== "All" && pat.status !== patientsStatusFilter) return false;
                     if (!patientsDirectoryQuery.trim()) return true;
                     const q = patientsDirectoryQuery.toLowerCase();
                     return pat.name.toLowerCase().includes(q) || pat.id.toLowerCase().includes(q) || pat.phone.includes(q);
                   })
-                  .map((pat) => (
-                    <tr key={pat.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-900/10 transition-colors">
-                      <td className="py-3.5 px-3 font-semibold text-slate-900 dark:text-white whitespace-nowrap">
-                        <button onClick={() => setSelectedPatientId(pat.id)} className="hover:underline text-left text-[16px] sm:text-[17px] font-semibold cursor-pointer">
-                          {pat.name}
-                        </button>
+                  .map((pat) => {
+                    const lastVisitDisplay = getPatientLastCompletedVisit(pat, appointments, treatments);
+                    return (
+                    <tr
+                      key={pat.id}
+                      onClick={() => setSelectedPatientId(pat.id)}
+                      className="hover:bg-blue-50/40 dark:hover:bg-slate-900/40 transition-colors cursor-pointer group"
+                    >
+                      <td className="py-3.5 px-3 font-mono text-[13px] font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                        {pat.id}
                       </td>
-                      <td className="py-3.5 px-3 text-[14px] sm:text-[15px] font-normal text-slate-500 whitespace-nowrap">{pat.phone}</td>
-                      <td className="py-3.5 px-3 text-[14px] sm:text-[15px] font-normal whitespace-nowrap">{pat.age} Years ({pat.gender[0]})</td>
-                      <td className="py-3.5 px-3 text-[13px] font-normal text-slate-455 whitespace-nowrap">{pat.visit}</td>
-                      <td className="py-3.5 px-3 text-[14px] sm:text-[15px] font-semibold text-red-600 whitespace-nowrap">{pat.balance}</td>
+                      <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap group-hover:text-blue-600 dark:group-hover:text-blue-400 text-[15px]">
+                        {pat.name}
+                      </td>
+                      <td className="py-3.5 px-3 text-[14px] font-normal text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {pat.phone}
+                      </td>
+                      <td className="py-3.5 px-3 text-[13px] font-normal text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {lastVisitDisplay}
+                      </td>
                       <td className="py-3.5 px-3 whitespace-nowrap">
-                        <span className={`px-2.5 py-0.5 rounded-full text-[12px] sm:text-[13px] font-medium inline-block ${
-                          pat.status === "Active" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"
-                        }`}>{pat.status}</span>
+                        <span className={`px-2.5 py-0.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 border ${
+                          pat.status === "Active"
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/50"
+                            : "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                        }`}>
+                          <span className={`h-1.5 w-1.5 rounded-full ${pat.status === "Active" ? "bg-emerald-500" : "bg-slate-400"}`} />
+                          {pat.status}
+                        </span>
                       </td>
-                      <td className="py-3.5 px-3 text-center whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-2.5">
-                          <button onClick={() => setSelectedPatientId(pat.id)} className="text-blue-605 hover:underline text-[14px] sm:text-[15px] font-semibold cursor-pointer">
-                            Open Profile
-                          </button>
+                      <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-2">
+                          {(isOwner || isReceptionist) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPatientStatusConfirmTarget({
+                                  patient: pat,
+                                  nextStatus: pat.status === "Active" ? "Inactive" : "Active",
+                                });
+                              }}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                pat.status === "Active"
+                                  ? "border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                  : "border-emerald-200 text-emerald-700 bg-emerald-50/70 hover:bg-emerald-100 dark:border-emerald-800 dark:text-emerald-300"
+                              }`}
+                            >
+                              {pat.status === "Active" ? "Deactivate" : "Activate"}
+                            </button>
+                          )}
                           {isOwner && (
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setPatientToDelete(pat);
                               }}
-                              className="text-rose-500 hover:text-rose-700 hover:underline text-[13px] font-medium cursor-pointer"
+                              className="p-1.5 rounded-md text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer transition-colors"
                               title={`Delete patient ${pat.name}`}
+                              aria-label={`Delete patient ${pat.name}`}
                             >
-                              Delete
+                              <Trash2 className="h-4 w-4" />
                             </button>
                           )}
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
               </tbody>
             </table>
           </div>
@@ -13828,18 +14776,50 @@ ${clinicName}`;
   };
 
   const renderTreatmentDetailsSection = (tr: TreatmentItem, onBack?: () => void) => {
-    const pat = patients.find(p => p.name === tr.patient || p.id === tr.patient);
-    const patName = tr.patient || "Patient";
-    const patId = pat?.id || "DS-1001";
+    const pat = patients.find(
+      p => (tr.patientId && (p.uuid === tr.patientId || p.id === tr.patientId)) || p.name === tr.patient || p.id === tr.patient
+    );
+    const patName = pat?.name || tr.patient || "Patient";
+    const patId = pat?.id || "—";
     const cost = tr.cost !== undefined && tr.cost !== null ? Number(tr.cost) : 0;
-    const paid = tr.stage === "Completed" ? cost : Math.round(cost * 0.6);
-    const remaining = cost - paid;
-    const invId = `INV-${tr.id.replace(/\D/g, '') || '1001'}`;
+    const matchingInvoices = invoices.filter(inv => {
+      const matchesPat =
+        (pat && (inv.patientId === pat.id || (pat.uuid && inv.patientUuid === pat.uuid))) ||
+        (inv.patientName && tr.patient && inv.patientName.trim().toLowerCase() === tr.patient.trim().toLowerCase());
+      if (!matchesPat) return false;
+      const memberSet = new Set(getTreatmentMemberIds(tr));
+      const itemMatchesId = Array.isArray(inv.items) && inv.items.some(it => it.treatmentId && memberSet.has(it.treatmentId));
+      const titleLower = tr.name.trim().toLowerCase();
+      const itemMatchesName =
+        (inv.treatment && inv.treatment.toLowerCase().includes(titleLower)) ||
+        (Array.isArray(inv.items) && inv.items.some(it => it.description && it.description.toLowerCase().includes(titleLower)));
+      return itemMatchesId || itemMatchesName;
+    });
+    const latestInv = matchingInvoices[0];
+    const paid = matchingInvoices.length > 0
+      ? Math.min(cost, matchingInvoices.reduce((s, inv) => s + (Number(inv.paidAmount) || 0), 0))
+      : 0;
+    const remaining = Math.max(0, cost - paid);
+    const invId = latestInv ? latestInv.id : "Not generated";
+    const paymentStatusText =
+      cost === 0 ? "No Charge" : remaining === 0 && paid > 0 ? "Paid" : paid > 0 ? "Partially Paid" : "Unpaid";
+    const lastPaymentText =
+      paid > 0
+        ? `₹${paid.toLocaleString()} on ${latestInv?.paymentDate || tr.date || dynamicTodayUiDate}`
+        : "No payments recorded yet";
 
     const timelineNodes = getPatientVisitsList(tr, treatments, appointments);
     const totalVisits = timelineNodes.length;
     const completedVisits = timelineNodes.filter(n => n.isCompleted).length;
-    const progressPct = totalVisits > 0 ? Math.min(100, Math.round((completedVisits / totalVisits) * 100)) : 0;
+    const isOverallCompleted = tr.stage === "Completed";
+    const progressPct = isOverallCompleted
+      ? 100
+      : (totalVisits > 0 ? Math.min(99, Math.round((completedVisits / totalVisits) * 100)) : 0);
+    const activeNodeIdx = timelineNodes.findIndex(n => n.isCurrent);
+    const activeNode = activeNodeIdx >= 0 ? timelineNodes[activeNodeIdx] : null;
+    const isReadyToFinalize = !isOverallCompleted && activeNodeIdx === totalVisits - 1;
+    const phaseMeta = parseTreatmentPhaseMetadata(tr.notes);
+    const completionDateDisplay = tr.completionDate || (phaseMeta.completedDate ? convertToUiDate(phaseMeta.completedDate) : "") || tr.date || "";
 
     return (
       <div className="space-y-6 animate-fadeIn text-slate-800 dark:text-slate-200">
@@ -13851,21 +14831,42 @@ ${clinicName}`;
               onClick={onBack}
               className="flex items-center gap-1.5 text-[12px] font-normal text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
             >
-              <ChevronLeft className="h-4 w-4" /> Back to Active Treatments
+              <ChevronLeft className="h-4 w-4" /> Back to Treatments
             </button>
           </div>
         )}
 
         {/* 1. Compact Patient Header Card */}
-        <div className="bg-white dark:bg-slate-955 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-5 shadow-xs flex justify-between items-center">
+        <div className="bg-white dark:bg-slate-955 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-5 shadow-xs flex flex-wrap justify-between items-center gap-4">
           <div>
-            <h1 className="text-base font-semibold leading-6 text-slate-900 dark:text-white tracking-tight">
-              {tr.name}
-            </h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-base font-semibold leading-6 text-slate-900 dark:text-white tracking-tight">
+                Treatment: {tr.name}
+              </h1>
+              {isOverallCompleted ? (
+                <span className="h-[22px] px-2.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  ✓ Completed{completionDateDisplay ? ` • ${completionDateDisplay}` : ""}
+                </span>
+              ) : (
+                <span className={`h-[22px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 border ${
+                  tr.stage === "In Progress"
+                    ? "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300"
+                    : "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300"
+                }`}>
+                  ● {tr.stage || "Planned"}
+                </span>
+              )}
+            </div>
             <p className="text-[12px] font-normal text-slate-400 dark:text-slate-500 mt-1">
               Patient: <span className="text-[14px] font-medium text-slate-800 dark:text-slate-200">{patName}</span>
               <span className="mx-2 text-slate-300 dark:text-slate-700">•</span>
               ID: <span className="text-[14px] font-medium text-slate-800 dark:text-slate-200">{patId}</span>
+              {tr.date && (
+                <>
+                  <span className="mx-2 text-slate-300 dark:text-slate-700">•</span>
+                  Session Date: <span className="text-[13px] font-medium text-slate-700 dark:text-slate-300">{tr.date}</span>
+                </>
+              )}
             </p>
           </div>
           {onBack && (
@@ -13879,41 +14880,176 @@ ${clinicName}`;
           )}
         </div>
 
+        {/* Teeth Involved Breakdown Card (Maintains per-tooth details inside grouped treatment) */}
+        {(() => {
+          const teethList = getTreatmentTeethList(tr);
+          if (teethList.length === 0) return null;
+          const detailsList: TreatmentToothDetail[] =
+            tr.toothDetails && tr.toothDetails.length > 0
+              ? tr.toothDetails
+              : teethList.map(tNum => ({
+                  tooth: tNum,
+                  cost: teethList.length > 0 ? Math.round((cost / teethList.length) * 100) / 100 : cost,
+                  stage: tr.stage,
+                  notes: parseTreatmentPhaseMetadata(tr.notes).cleanNotes,
+                }));
+
+          return (
+            <div className="bg-white dark:bg-slate-955 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Teeth Involved ({teethList.length})
+                </h2>
+                <span className="text-xs font-medium text-slate-400">
+                  Grouped Session • Total: {formatCurrencyINR(cost)}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {detailsList.map((td) => (
+                  <div
+                    key={td.tooth}
+                    className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 flex flex-col justify-between gap-1"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-blue-700 dark:text-blue-400">
+                        Tooth #{td.tooth}
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                        {formatCurrencyINR(td.cost)}
+                      </span>
+                    </div>
+                    {td.notes && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                        {td.notes}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* 2. Horizontal Treatment Progress Timeline Card */}
         <div className="bg-white dark:bg-slate-955 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-6 shadow-xs space-y-5">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-            <div>
-              <div className="flex items-center gap-2.5">
+          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold leading-6 text-slate-900 dark:text-white tracking-tight">Treatment Progress</h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingPhaseTreatment(tr);
-                    const activeNode = timelineNodes.find(n => n.isCurrent);
-                    setSelectedPhaseStage(activeNode ? activeNode.title : (tr.stage || "In Progress"));
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 dark:bg-blue-955/40 dark:hover:bg-blue-900/60 text-blue-600 dark:text-blue-400 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                  title="Update Treatment Phase"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  <span>Update Phase</span>
-                </button>
+
+                {!isReceptionist && !isOverallCompleted && (
+                  <>
+                    {activeNode && activeNodeIdx < totalVisits - 1 && (
+                      <button
+                        type="button"
+                        disabled={savingPhase}
+                        onClick={() => handleAdvanceSinglePhase(tr)}
+                        className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                        title={`Complete Phase ${activeNode.num}: ${activeNode.title}`}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Complete Phase {activeNode.num}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={savingPhase}
+                      onClick={() => openCompleteTreatmentConfirmation(tr)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        isReadyToFinalize
+                          ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs"
+                          : "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                      }`}
+                      title="Finalize and mark entire treatment Completed"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{isReadyToFinalize ? "Mark Treatment as Completed" : "Mark Completed"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPhaseTreatment(tr);
+                        setSelectedPhaseStage(activeNode ? activeNode.title : (tr.stage || "In Progress"));
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 dark:bg-blue-955/40 dark:hover:bg-blue-900/60 text-blue-600 dark:text-blue-400 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                      title="Select or Update Clinical Phase"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Update Phase</span>
+                    </button>
+                  </>
+                )}
+
+                {!isReceptionist && isOverallCompleted && (
+                  <button
+                    type="button"
+                    disabled={savingPhase}
+                    onClick={() => {
+                      const clinicalPhases = timelineNodes.slice(0, -1);
+                      const fallbackPhase = clinicalPhases[clinicalPhases.length - 1]?.title || timelineNodes[0]?.title || "Follow-up";
+                      setReopeningTreatmentConfirm({
+                        treatment: tr,
+                        targetPhase: fallbackPhase,
+                        reason: "",
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+                    title="Reopen treatment without deleting treatment history"
+                  >
+                    Reopen Treatment
+                  </button>
+                )}
               </div>
-              <p className="text-[14px] font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+              <p className="text-[14px] font-medium text-slate-500 dark:text-slate-400">
                 {completedVisits} of {totalVisits} Phases Completed
+                {isOverallCompleted && completionDateDisplay && (
+                  <span className="ml-2 text-emerald-600 dark:text-emerald-400 font-semibold">
+                    • Completed on {completionDateDisplay}
+                  </span>
+                )}
               </p>
             </div>
 
-            <div className="flex items-center gap-3 bg-slate-50/80 dark:bg-slate-900/50 p-2.5 px-4 rounded-xl border border-slate-100 dark:border-slate-800/80 shrink-0">
+            <div className={`flex items-center gap-3 p-2.5 px-4 rounded-xl border shrink-0 ${
+              isOverallCompleted
+                ? "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50"
+                : "bg-slate-50/80 dark:bg-slate-900/50 border-slate-100 dark:border-slate-800/80"
+            }`}>
               <div className="text-right">
                 <span className="text-[12px] font-medium uppercase tracking-wider text-slate-400 block">Overall</span>
-                <span className="text-[14px] font-medium text-blue-600 dark:text-blue-400">{progressPct}% Complete</span>
+                <span className={`text-[14px] font-bold ${
+                  isOverallCompleted ? "text-emerald-600 dark:text-emerald-400" : "text-blue-600 dark:text-blue-400"
+                }`}>
+                  {progressPct}% Complete
+                </span>
               </div>
               <div className="w-24 bg-slate-200/80 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
-                <div className="bg-blue-600 h-full rounded-full transition-all duration-500" style={{ width: `${progressPct}%` }}></div>
+                <div
+                  className={`${isOverallCompleted ? "bg-emerald-500" : "bg-blue-600"} h-full rounded-full transition-all duration-500`}
+                  style={{ width: `${progressPct}%` }}
+                />
               </div>
             </div>
           </div>
+
+          {isReadyToFinalize && (
+            <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <span className="text-emerald-800 dark:text-emerald-300 font-semibold">
+                All prerequisite clinical phases are complete. Confirm the final Completed phase to finalize this treatment record.
+              </span>
+              {!isReceptionist && (
+                <button
+                  type="button"
+                  onClick={() => openCompleteTreatmentConfirmation(tr)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs cursor-pointer shrink-0"
+                >
+                  Confirm & Complete Treatment
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Legend */}
           <div className="flex items-center gap-4 text-[12px] font-normal text-slate-400 dark:text-slate-500 pt-2 border-t border-slate-100 dark:border-slate-800/80">
@@ -13924,30 +15060,56 @@ ${clinicName}`;
 
           {/* Horizontal Nodes Grid */}
           <div className="overflow-x-auto scrollbar-thin pb-1">
-            <div className="grid grid-cols-6 min-w-[720px] gap-3 pt-1">
-              {timelineNodes.map((node) => (
-                <div
-                  key={node.num}
-                  className={`p-3 rounded-xl border transition-all ${
-                    node.isCurrent
-                      ? "bg-blue-50/70 dark:bg-blue-955/40 border-blue-100 dark:border-blue-900/40 text-blue-700 dark:text-blue-300"
-                      : node.isCompleted
-                      ? "bg-slate-50/60 dark:bg-slate-900/40 border-slate-100 dark:border-slate-800/80 text-slate-800 dark:text-slate-200"
-                      : "bg-slate-50/30 dark:bg-slate-900/20 border-slate-100 dark:border-slate-800/40 opacity-60 text-slate-400"
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[12px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                      Phase {node.num}
+            <div
+              className="grid gap-3 pt-1"
+              style={{ gridTemplateColumns: `repeat(${Math.max(1, timelineNodes.length)}, minmax(145px, 1fr))` }}
+            >
+              {timelineNodes.map((node, idx) => {
+                const isFinalCompletedNode = idx === timelineNodes.length - 1;
+                return (
+                  <div
+                    key={node.num}
+                    className={`p-3 rounded-xl border transition-all ${
+                      node.isCompleted && isFinalCompletedNode
+                        ? "bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 shadow-xs"
+                        : node.isCurrent
+                        ? isFinalCompletedNode
+                          ? "bg-emerald-50/60 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
+                          : "bg-blue-50/70 dark:bg-blue-955/40 border-blue-200 dark:border-blue-900/40 text-blue-700 dark:text-blue-300"
+                        : node.isCompleted
+                        ? "bg-slate-50/60 dark:bg-slate-900/40 border-emerald-200/70 dark:border-slate-800/80 text-slate-800 dark:text-slate-200"
+                        : "bg-slate-50/30 dark:bg-slate-900/20 border-slate-100 dark:border-slate-800/40 opacity-60 text-slate-400"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className={`text-[12px] font-medium uppercase tracking-wider ${
+                        node.isCompleted && isFinalCompletedNode
+                          ? "text-emerald-700 dark:text-emerald-400"
+                          : "text-slate-400 dark:text-slate-500"
+                      }`}>
+                        Phase {node.num}
+                      </span>
+                      {node.isCompleted && <span className="h-4 w-4 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold">✓</span>}
+                      {node.isCurrent && (
+                        <span className={`h-4 w-4 rounded-full text-white flex items-center justify-center text-[9px] font-bold ring-2 ${
+                          isFinalCompletedNode
+                            ? "bg-emerald-600 ring-emerald-200 dark:ring-emerald-900"
+                            : "bg-blue-600 ring-blue-200 dark:ring-blue-900"
+                        }`}>●</span>
+                      )}
+                      {!node.isCompleted && !node.isCurrent && <span className="h-4 w-4 rounded-full border border-slate-300 dark:border-slate-700 flex items-center justify-center text-[9px] text-slate-400">○</span>}
+                    </div>
+                    <span className="text-[14px] font-medium block truncate" title={node.title}>{node.title}</span>
+                    <span className={`text-[12px] font-normal block mt-0.5 truncate ${
+                      node.isCompleted && isFinalCompletedNode
+                        ? "text-emerald-700 dark:text-emerald-300 font-medium"
+                        : "text-slate-400 dark:text-slate-500"
+                    }`}>
+                      {node.date}
                     </span>
-                    {node.isCompleted && <span className="h-4 w-4 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold">✓</span>}
-                    {node.isCurrent && <span className="h-4 w-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[9px] font-bold ring-2 ring-blue-200 dark:ring-blue-900">●</span>}
-                    {!node.isCompleted && !node.isCurrent && <span className="h-4 w-4 rounded-full border border-slate-300 dark:border-slate-700 flex items-center justify-center text-[9px] text-slate-400">○</span>}
                   </div>
-                  <span className="text-[14px] font-medium block truncate">{node.title}</span>
-                  <span className="text-[12px] font-normal text-slate-400 dark:text-slate-500 block mt-0.5 truncate">{node.date}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -14050,19 +15212,19 @@ ${clinicName}`;
                   <div className="flex justify-between items-center text-[12px]">
                     <span className="font-medium text-slate-400 dark:text-slate-500">Last Payment</span>
                     <span className="text-[14px] font-medium text-slate-700 dark:text-slate-300">
-                      {paid > 0
-                        ? `₹${paid.toLocaleString()} on ${tr.date || dynamicTodayUiDate}`
-                        : "No payments recorded yet"}
+                      {lastPaymentText}
                     </span>
                   </div>
                   <div className="flex justify-between items-center text-[12px]">
                     <span className="font-medium text-slate-400 dark:text-slate-500">Payment Status</span>
                     <span className={`px-2.5 py-0.5 rounded-full text-[12px] font-medium ${
-                      remaining === 0
+                      paymentStatusText === "Paid"
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-955/40 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-900/40"
-                        : "bg-amber-50 text-amber-700 dark:bg-amber-955/40 dark:text-amber-400 border border-amber-100 dark:border-amber-900/40"
+                        : paymentStatusText === "Partially Paid"
+                        ? "bg-amber-50 text-amber-700 dark:bg-amber-955/40 dark:text-amber-400 border border-amber-100 dark:border-amber-900/40"
+                        : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
                     }`}>
-                      {remaining === 0 ? "Paid" : "Partially Paid"}
+                      {paymentStatusText}
                     </span>
                   </div>
                   <div className="flex justify-between items-center text-[12px]">
@@ -14076,13 +15238,15 @@ ${clinicName}`;
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800/80">
               <Button
                 onClick={() => {
+                  const invDesc = getTreatmentDisplayTitle(tr);
                   const inv: InvoiceItem = {
                     id: `INV-${Date.now().toString().slice(-4)}`,
-                    patientId: tr.patient,
-                    patientName: tr.patient,
+                    patientId: pat?.id || tr.patient,
+                    patientUuid: pat?.uuid,
+                    patientName: pat?.name || tr.patient,
                     doctor: tr.doctor,
-                    treatment: tr.name,
-                    items: [{ description: tr.name, amount: cost }],
+                    treatment: invDesc,
+                    items: [{ description: invDesc, quantity: 1, unitPrice: cost, amount: cost, treatmentId: tr.id }],
                     discount: 0,
                     tax: 0,
                     subtotal: cost,
@@ -14111,29 +15275,68 @@ ${clinicName}`;
       return renderTreatmentDetailsSection(selectedTreatmentDetail, () => setSelectedTreatmentDetail(null));
     }
 
+    const groupedTreatments = groupTreatmentsForDisplay(treatments);
+    const filteredTreatments = groupedTreatments.filter(tr => {
+      if (treatmentsStatusFilter === "All") return true;
+      return tr.stage === treatmentsStatusFilter;
+    });
+
     return (
-      <div className="space-y-6 animate-fadeIn">
+      <div className="space-y-4 animate-fadeIn">
+        {/* Status Filter Pills Bar */}
+        <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 bg-slate-100/80 dark:bg-slate-900 p-1 rounded-xl border border-slate-200/70 dark:border-slate-800">
+            {(["All", "In Progress", "Planned", "Completed"] as const).map((statusTab) => {
+              const count = statusTab === "All"
+                ? groupedTreatments.length
+                : groupedTreatments.filter(t => t.stage === statusTab).length;
+              const isSelected = treatmentsStatusFilter === statusTab;
+              return (
+                <button
+                  key={statusTab}
+                  type="button"
+                  onClick={() => setTreatmentsStatusFilter(statusTab)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    isSelected
+                      ? "bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs"
+                      : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {statusTab === "In Progress" ? "Ongoing" : statusTab} ({count})
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-[11px] font-medium text-slate-400">
+            Click any treatment row to inspect phases, teeth involved, or mark completion
+          </span>
+        </div>
+
         <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xs overflow-x-auto scrollbar-thin">
-          <table className="w-full min-w-[760px] text-left border-collapse text-xs font-semibold">
+          <table className="w-full min-w-[780px] text-left border-collapse text-xs font-semibold">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] text-slate-400 uppercase tracking-wider">
-                <th className="py-3 px-3 whitespace-nowrap min-w-[180px]">Treatment Name</th>
+                <th className="py-3 px-3 whitespace-nowrap min-w-[200px]">Treatment Name</th>
                 <th className="py-3 px-3 whitespace-nowrap min-w-[160px]">Patient</th>
                 <th className="py-3 px-3 whitespace-nowrap min-w-[160px]">Doctor</th>
-                <th className="py-3 px-3 whitespace-nowrap min-w-[110px]">Phases</th>
-                <th className="py-3 px-3 whitespace-nowrap min-w-[120px]">Status</th>
+                <th className="py-3 px-3 whitespace-nowrap min-w-[130px]">Phases</th>
+                <th className="py-3 px-3 whitespace-nowrap min-w-[140px]">Status</th>
                 <th className="py-3 px-3 whitespace-nowrap text-right min-w-[130px]">Estimated Cost (₹)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-900 text-slate-705">
-              {treatments.map((tr) => {
+              {filteredTreatments.length > 0 ? (
+                filteredTreatments.map((tr) => {
                   const pTreatments = treatments.filter(t => t.patient && tr.patient && t.patient.toLowerCase() === tr.patient.toLowerCase());
                   const pAppts = appointments.filter(a => a.patientName && tr.patient && a.patientName.toLowerCase() === tr.patient.toLowerCase() && a.status !== "Cancelled");
                   const visits = getPatientVisitsList(tr, pTreatments, pAppts);
                   const total = visits.length;
                   const completed = visits.filter(v => v.isCompleted).length;
+                  const pct = tr.stage === "Completed" ? 100 : (total > 0 ? Math.min(99, Math.round((completed / total) * 100)) : 0);
                   const costVal = tr.cost !== undefined && tr.cost !== null ? Number(tr.cost) : 0;
-                  const isCompleted = tr.stage === "Completed" || (total > 0 && completed === total);
+                  const isCompleted = tr.stage === "Completed";
+                  const teethList = getTreatmentTeethList(tr);
+                  const displayTitle = getTreatmentDisplayTitle(tr);
 
                   return (
                     <tr
@@ -14141,20 +15344,41 @@ ${clinicName}`;
                       onClick={() => setSelectedTreatmentDetail(tr)}
                       className="hover:bg-blue-50/40 dark:hover:bg-slate-900/40 transition-colors cursor-pointer group"
                     >
-                      <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap group-hover:text-blue-600 dark:group-hover:text-blue-400">{tr.name}</td>
+                      <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                        <span>{displayTitle}</span>
+                        {teethList.length === 1 && (
+                          <span className="ml-1.5 text-[11px] font-medium text-slate-500">
+                            (Tooth #{teethList[0]})
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3.5 px-3 whitespace-nowrap">{tr.patient}</td>
                       <td className="py-3.5 px-3 whitespace-nowrap">{tr.doctor}</td>
                       <td className="py-3.5 px-3 font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {completed} / {total} Phases
+                        <span>{completed} / {total} Phases</span>
+                        <span className={`ml-1.5 text-[10px] font-bold ${isCompleted ? "text-emerald-600" : "text-blue-600"}`}>
+                          ({pct}%)
+                        </span>
                       </td>
                       <td className="py-3.5 px-3 whitespace-nowrap">
                         {isCompleted ? (
-                          <span className="h-[22px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-slate-100 text-slate-700 dark:bg-slate-900 dark:text-slate-300 border border-slate-200 dark:border-slate-800">
-                            <span className="text-[9px]">⚪</span> Completed
+                          <div className="space-y-0.5">
+                            <span className="h-[22px] px-2.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                              ✓ Completed
+                            </span>
+                            {tr.completionDate && (
+                              <span className="block text-[10px] text-emerald-600 dark:text-emerald-400 font-medium pl-1">
+                                {tr.completionDate}
+                              </span>
+                            )}
+                          </div>
+                        ) : tr.stage === "In Progress" ? (
+                          <span className="h-[22px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-blue-50 text-blue-700 dark:bg-blue-955/40 dark:text-blue-300 border border-blue-200 dark:border-blue-900/40">
+                            <span className="h-1.5 w-1.5 rounded-full bg-blue-600" /> In Progress
                           </span>
                         ) : (
-                          <span className="h-[22px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-955/40 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-900/40">
-                            <span className="text-[9px]">🟢</span> Active
+                          <span className="h-[22px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-900/40">
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" /> Planned
                           </span>
                         )}
                       </td>
@@ -14163,7 +15387,14 @@ ${clinicName}`;
                       </td>
                     </tr>
                   );
-                })}
+                })
+              ) : (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-400 font-medium">
+                    No treatments match this filter.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -14435,11 +15666,15 @@ ${clinicName}`;
                                       <option value="">-- Select Saved Treatment or Catalogue --</option>
                                       {getSavedTreatmentsForPatient(modalPat).length > 0 && (
                                         <optgroup label="Patient's Saved Treatments">
-                                          {getSavedTreatmentsForPatient(modalPat).map((tr) => (
-                                            <option key={tr.id} value={`__tr__${tr.id}`}>
-                                              {tr.name}{tr.tooth ? ` (#${tr.tooth})` : ""} — {formatCurrencyINR(tr.cost)}
-                                            </option>
-                                          ))}
+                                          {getSavedTreatmentsForPatient(modalPat).map((tr) => {
+                                            const trTeeth = getTreatmentTeethList(tr);
+                                            const trLabel = trTeeth.length > 0 ? ` (${trTeeth.map(n => `#${n}`).join(", ")})` : "";
+                                            return (
+                                              <option key={tr.id} value={`__tr__${tr.id}`}>
+                                                {tr.name}{trLabel} — {formatCurrencyINR(tr.cost)}
+                                              </option>
+                                            );
+                                          })}
                                         </optgroup>
                                       )}
                                       {TREATMENT_CATEGORIES.map((cat) => (
@@ -19659,12 +20894,246 @@ ${clinicName}`;
                 <Button
                   type="submit"
                   disabled={savingPhase}
-                  className="h-9 px-5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold flex items-center gap-2 cursor-pointer"
+                  className={`h-9 px-5 rounded text-white font-semibold flex items-center gap-2 cursor-pointer ${
+                    selectedPhaseStage === "Completed"
+                      ? "bg-emerald-600 hover:bg-emerald-500"
+                      : "bg-blue-600 hover:bg-blue-500"
+                  }`}
                 >
-                  {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save Phase"}
+                  {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : selectedPhaseStage === "Completed" ? "Continue to Finalize..." : "Save Phase"}
                 </Button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM FINALIZE TREATMENT COMPLETION MODAL */}
+      {completingTreatmentConfirm && (
+        <div className="fixed inset-0 z-55 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl max-w-md w-full space-y-4 animate-fadeIn">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Confirm Treatment Completion
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompletingTreatmentConfirm(null)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-1 rounded-lg text-lg leading-none"
+              >
+                ×
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmFinalizeCompletion} className="space-y-4 text-xs font-semibold">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-100 dark:border-slate-800 space-y-1">
+                <p className="text-slate-500">Treatment: <strong className="text-slate-900 dark:text-white">{completingTreatmentConfirm.treatment.name}</strong></p>
+                <p className="text-slate-500">Patient: <strong className="text-slate-900 dark:text-white">{completingTreatmentConfirm.treatment.patient}</strong></p>
+              </div>
+
+              {completingTreatmentConfirm.pendingPhases.length > 0 ? (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-2">
+                  <p className="text-amber-800 dark:text-amber-300 font-bold">
+                    {completingTreatmentConfirm.pendingPhases.length} clinical phase(s) are still pending:
+                  </p>
+                  <ul className="list-disc pl-4 space-y-0.5 text-amber-700 dark:text-amber-300 font-medium">
+                    {completingTreatmentConfirm.pendingPhases.map(p => (
+                      <li key={p.num}>Phase {p.num}: {p.title}</li>
+                    ))}
+                  </ul>
+                  <label className="flex items-start gap-2 pt-1 cursor-pointer text-amber-900 dark:text-amber-200">
+                    <input
+                      type="checkbox"
+                      checked={completingTreatmentConfirm.acknowledgedPending}
+                      onChange={e =>
+                        setCompletingTreatmentConfirm(prev =>
+                          prev ? { ...prev, acknowledgedPending: e.target.checked } : null
+                        )
+                      }
+                      className="mt-0.5 h-3.5 w-3.5 rounded accent-emerald-600 cursor-pointer"
+                    />
+                    <span>I confirm all clinical care is complete and want to mark all phases as Completed (100%).</span>
+                  </label>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-300">
+                  All clinical phases have been completed. Finalizing will mark the treatment as Completed (100%) and preserve its history.
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="actualCompletionDate" className="text-slate-700 dark:text-slate-300">
+                  Actual Treatment Completion Date
+                </Label>
+                <Input
+                  id="actualCompletionDate"
+                  type="date"
+                  value={completingTreatmentConfirm.completionDate}
+                  onChange={e =>
+                    setCompletingTreatmentConfirm(prev =>
+                      prev ? { ...prev, completionDate: e.target.value } : null
+                    )
+                  }
+                  required
+                />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <Button
+                  type="button"
+                  onClick={() => setCompletingTreatmentConfirm(null)}
+                  className="h-9 px-4 rounded border font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={savingPhase || (completingTreatmentConfirm.pendingPhases.length > 0 && !completingTreatmentConfirm.acknowledgedPending)}
+                  className="h-9 px-5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-2 cursor-pointer"
+                >
+                  {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : "Confirm & Mark Completed"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* REOPEN COMPLETED TREATMENT MODAL */}
+      {reopeningTreatmentConfirm && (
+        <div className="fixed inset-0 z-55 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl max-w-md w-full space-y-4 animate-fadeIn">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Reopen Completed Treatment
+              </h3>
+              <button
+                type="button"
+                onClick={() => setReopeningTreatmentConfirm(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer p-1 rounded-lg text-lg leading-none"
+              >
+                ×
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmReopenTreatment} className="space-y-4 text-xs font-semibold">
+              <p className="text-slate-500">
+                Reopening <strong className="text-slate-900 dark:text-white">{reopeningTreatmentConfirm.treatment.name}</strong> preserves all previous clinical notes, cost records, and treatment history.
+              </p>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="reopenPhaseSelect">Resume At Clinical Phase</Label>
+                <select
+                  id="reopenPhaseSelect"
+                  value={reopeningTreatmentConfirm.targetPhase}
+                  onChange={e =>
+                    setReopeningTreatmentConfirm(prev =>
+                      prev ? { ...prev, targetPhase: e.target.value } : null
+                    )
+                  }
+                  className="flex h-10 w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  {getTreatmentPhaseNames(reopeningTreatmentConfirm.treatment.name)
+                    .filter(p => p !== "Completed")
+                    .map((phaseTitle, i) => (
+                      <option key={phaseTitle} value={phaseTitle}>
+                        Phase {i + 1}: {phaseTitle}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="reopenReasonInput">Reason (Optional)</Label>
+                <Input
+                  id="reopenReasonInput"
+                  placeholder="e.g. Patient returned for follow-up adjustment"
+                  value={reopeningTreatmentConfirm.reason}
+                  onChange={e =>
+                    setReopeningTreatmentConfirm(prev =>
+                      prev ? { ...prev, reason: e.target.value } : null
+                    )
+                  }
+                />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <Button
+                  type="button"
+                  onClick={() => setReopeningTreatmentConfirm(null)}
+                  className="h-9 px-4 rounded border font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={savingPhase}
+                  className="h-9 px-5 rounded bg-blue-600 hover:bg-blue-500 text-white font-semibold flex items-center gap-2 cursor-pointer"
+                >
+                  {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : "Reopen Treatment"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM PATIENT ACTIVE / INACTIVE STATUS MODAL */}
+      {patientStatusConfirmTarget && (
+        <div className="fixed inset-0 z-55 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl max-w-sm w-full space-y-4 animate-fadeIn">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {patientStatusConfirmTarget.nextStatus === "Inactive" ? "Deactivate Patient" : "Activate Patient"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPatientStatusConfirmTarget(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer p-1 rounded-lg text-lg leading-none"
+              >
+                ×
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {patientStatusConfirmTarget.nextStatus === "Inactive" ? (
+                <>
+                  Mark <strong className="text-slate-900 dark:text-white">{patientStatusConfirmTarget.patient.name}</strong> ({patientStatusConfirmTarget.patient.id}) as{" "}
+                  <strong className="text-slate-700 dark:text-slate-200">Inactive</strong>? Their clinical, treatment, and billing history will remain preserved.
+                </>
+              ) : (
+                <>
+                  Reactivate <strong className="text-slate-900 dark:text-white">{patientStatusConfirmTarget.patient.name}</strong> ({patientStatusConfirmTarget.patient.id}) as{" "}
+                  <strong className="text-emerald-700 dark:text-emerald-400">Active</strong>?
+                </>
+              )}
+            </p>
+
+            <div className="flex justify-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <Button
+                type="button"
+                onClick={() => setPatientStatusConfirmTarget(null)}
+                className="h-9 px-4 rounded border text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                disabled={isUpdatingPatientStatus}
+                onClick={handleConfirmPatientStatusChange}
+                className={`h-9 px-4 rounded text-xs font-semibold text-white cursor-pointer flex items-center gap-1.5 ${
+                  patientStatusConfirmTarget.nextStatus === "Inactive"
+                    ? "bg-slate-700 hover:bg-slate-800"
+                    : "bg-emerald-600 hover:bg-emerald-500"
+                }`}
+              >
+                {isUpdatingPatientStatus && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {patientStatusConfirmTarget.nextStatus === "Inactive" ? "Confirm Deactivate" : "Confirm Activate"}
+              </Button>
+            </div>
           </div>
         </div>
       )}
@@ -19704,24 +21173,43 @@ ${clinicName}`;
                 try {
                   const docObj = doctors.find(d => d.name === editTrDoctor);
                   const parsedEdit = parseTreatmentEntry(editTrName.trim(), treatmentCategories);
-                  const updatePayload = {
+                  const isEditingToCompleted = editTrStatus === "Completed";
+                  const existingMeta = parseTreatmentPhaseMetadata(editingPatientTreatment.notes);
+                  const completionDateDb = isEditingToCompleted
+                    ? (existingMeta.completedDate || getTodayKolkataDbDate())
+                    : "";
+                  const updatedNotes = buildTreatmentPhaseNotes({
+                    existingNotes: editTrNotes.trim(),
+                    phaseTitle: isEditingToCompleted
+                      ? "Completed"
+                      : (existingMeta.currentPhase === "Completed" ? "" : existingMeta.currentPhase),
+                    completedDate: isEditingToCompleted ? completionDateDb : null,
+                    sessionId: editingPatientTreatment.treatmentGroupId || existingMeta.sessionId,
+                    toothDetails: editingPatientTreatment.toothDetails || existingMeta.toothDetails,
+                  });
+
+                  const updatePayload: Record<string, any> = {
                     name: editTrName.trim(),
                     category: parsedEdit.category || null,
                     doctor_id: docObj?.id || null,
                     stage: editTrStatus,
+                    status: isEditingToCompleted ? "Completed" : "Active",
                     tooth_number: editTrTooth ? Number(editTrTooth) : null,
                     cost: numericCost,
                     diagnosis: editTrDiagnosis.trim() || null,
-                    notes: editTrNotes.trim() || null,
+                    notes: updatedNotes || null,
                     treatment_date: editTrDate || getTodayKolkataDbDate()
                   };
+                  if (hasTreatmentCompletionColsRef.current) {
+                    updatePayload.completion_date = isEditingToCompleted ? completionDateDb : null;
+                    updatePayload.completed_at = isEditingToCompleted ? new Date().toISOString() : null;
+                  }
 
-                  const { data: updatedTr, error: updErr } = await supabase
-                    .from("treatments")
-                    .update(updatePayload)
-                    .eq("id", editingPatientTreatment.id)
-                    .select()
-                    .single();
+                  const memberIds = getTreatmentMemberIds(editingPatientTreatment);
+                  const { data: updatedRows, error: updErr } = memberIds.length > 1
+                    ? await supabase.from("treatments").update(updatePayload).in("id", memberIds).select()
+                    : await supabase.from("treatments").update(updatePayload).eq("id", editingPatientTreatment.id).select();
+                  const updatedTr = Array.isArray(updatedRows) ? updatedRows[0] : null;
 
                   if (updErr || !updatedTr) {
                     console.error("Failed to update treatment in database:", updErr?.message, updErr?.code);
@@ -19732,20 +21220,23 @@ ${clinicName}`;
                   const savedCost = updatedTr.cost !== null && updatedTr.cost !== undefined
                     ? Number(updatedTr.cost)
                     : numericCost;
+                  const memberIdSet = new Set(memberIds);
 
                   setTreatments(prev =>
                     prev.map(t =>
-                      t.id === editingPatientTreatment.id
+                      memberIdSet.has(t.id)
                         ? {
                             ...t,
                             name: updatedTr.name || editTrName.trim(),
                             doctor: editTrDoctor || t.doctor,
                             stage: (updatedTr.stage as any) || editTrStatus,
-                            tooth: updatedTr.tooth_number || undefined,
-                            cost: savedCost,
+                            tooth: updatedTr.tooth_number || t.tooth,
+                            cost: memberIds.length === 1 ? savedCost : t.cost,
                             diagnosis: updatedTr.diagnosis || undefined,
                             notes: updatedTr.notes || "",
-                            date: updatedTr.treatment_date ? convertToUiDate(updatedTr.treatment_date) : t.date
+                            date: updatedTr.treatment_date ? convertToUiDate(updatedTr.treatment_date) : t.date,
+                            completionDate: isEditingToCompleted ? convertToUiDate(updatedTr.completion_date || completionDateDb) : undefined,
+                            completedAt: isEditingToCompleted ? (updatedTr.completed_at || completionDateDb) : undefined,
                           }
                         : t
                     )
