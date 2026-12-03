@@ -172,6 +172,7 @@ export interface StockTransaction {
 export interface StructuredPrescriptionItem {
   medicine_id?: string;
   medicine_name: string;
+  composition?: string;
   dosage: string;
   freq?: string;
   duration: string;
@@ -3027,15 +3028,15 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [prescDate, setPrescDate] = useState("");
   const [prescDiagnosis, setPrescDiagnosis] = useState("");
   const [prescAdvice, setPrescAdvice] = useState("");
-  const [prescMeds, setPrescMeds] = useState<{ name: string; dosage: string; freq: string; duration: string; instructions: string }[]>([
-    { name: "", dosage: "", freq: "", duration: "", instructions: "" }
+  const [prescMeds, setPrescMeds] = useState<{ name: string; composition?: string; dosage: string; freq: string; duration: string; instructions: string }[]>([
+    { name: "", composition: "", dosage: "", freq: "", duration: "", instructions: "" }
   ]);
   const [showPrescriptionPreviewModal, setShowPrescriptionPreviewModal] = useState(false);
   const [activePrintPrescription, setActivePrintPrescription] = useState<{
     doctorName?: string;
     date?: string;
     diagnosis?: string;
-    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string }>;
+    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string; composition?: string }>;
     advice?: string;
   } | null>(null);
 
@@ -4358,6 +4359,42 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     showToast("Appointment scheduled successfully.", "success");
   };
 
+  const getMedicineComposition = (medName: string, explicitComposition?: string): string => {
+    if (explicitComposition && explicitComposition.trim()) return explicitComposition.trim();
+    const norm = medName.trim().toLowerCase();
+    if (!norm) return "";
+    const matched = medicines.find(m => m.name.trim().toLowerCase() === norm);
+    return (matched?.formulation || matched?.description || getFormulationForMedicine(medName) || "").trim();
+  };
+
+  const buildPrescriptionPdfMedicines = (
+    rawMeds: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string; composition?: string; freq?: string }>
+  ) =>
+    rawMeds
+      .filter(m => m.name && m.name.trim())
+      .map(m => ({
+        name: m.name,
+        dosage: m.dosage,
+        duration: m.duration,
+        instructions: m.instructions,
+        strength: m.strength,
+        composition: getMedicineComposition(m.name, m.composition),
+      }));
+
+  const formatPrescriptionDisplayLine = (m: {
+    name?: string;
+    medicine_name?: string;
+    dosage?: string;
+    duration?: string;
+    instructions?: string;
+  }) => {
+    const nameStr = (m.name || m.medicine_name || "").trim();
+    const dosageStr = (m.dosage || "").trim();
+    const durationStr = (m.duration || "").trim() ? ` for ${(m.duration || "").trim()}` : "";
+    const instructionsStr = (m.instructions || "").trim() ? ` [${(m.instructions || "").trim()}]` : "";
+    return `${nameStr} (${dosageStr})${durationStr}${instructionsStr}`;
+  };
+
   const handleSavePrescription = async (e: React.FormEvent) => {
     e.preventDefault();
     if (prescMeds.some(m => !m.name.trim())) {
@@ -4378,13 +4415,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const patientItem = patients.find(p => p.id === selectedPatientId);
     if (!patientItem) return;
 
-    const formattedList = prescMeds.map(m => {
-      const nameStr = m.name.trim();
-      const dosageStr = m.dosage.trim();
-      const durationStr = m.duration.trim() ? ` for ${m.duration.trim()}` : "";
-      const instructionsStr = m.instructions.trim() ? ` [${m.instructions.trim()}]` : "";
-      return `${nameStr} (${dosageStr})${durationStr}${instructionsStr}`;
-    });
+    const formattedList = prescMeds.map(m => formatPrescriptionDisplayLine(m));
 
     let updatedNotes = [...(patientItem.notes || [])];
     if (noteTitle.trim() && noteContent.trim()) {
@@ -4394,6 +4425,25 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     }
 
     const docName = prescDoctor || (doctors[0]?.name || "");
+    const prescDateValue = prescDate || new Date().toISOString().slice(0, 10);
+
+    const structuredItems: StructuredPrescriptionItem[] = prescMeds.map(m => {
+      const matchedMed = medicines.find(
+        med => med.name.trim().toLowerCase() === m.name.trim().toLowerCase()
+      );
+      return {
+        medicine_id: (m as any).medicine_id || matchedMed?.id,
+        medicine_name: m.name.trim(),
+        composition: getMedicineComposition(m.name, m.composition),
+        dosage: m.dosage,
+        freq: m.freq,
+        duration: m.duration,
+        instructions: m.instructions,
+        dispensing_quantity: (m as any).dispensing_quantity || 10,
+        stock_unit: (m as any).stock_unit || matchedMed?.stock_unit || "tablets",
+        dispensed: false,
+      };
+    });
 
     const newFile = {
       name: `prescription_${new Date(prescDate || Date.now()).toISOString().slice(0,10)}.pdf`,
@@ -4418,6 +4468,25 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
+    const { data: insertedPresc, error: insertPrescErr } = await supabase
+      .from("patient_prescriptions")
+      .insert({
+        patient_id: patientItem.id,
+        patient_name: patientItem.name,
+        doctor_name: docName,
+        prescription_date: prescDateValue,
+        diagnosis: prescDiagnosis || null,
+        advice: prescAdvice || null,
+        items: structuredItems,
+      })
+      .select()
+      .single();
+
+    if (insertPrescErr) {
+      console.error("Failed to save structured prescription record:", insertPrescErr);
+      showToast("Saved patient prescription, but failed to persist structured prescription history.", "error");
+    }
+
     setPatients(prev => prev.map(p => {
       if (p.id === selectedPatientId) {
         return {
@@ -4430,29 +4499,32 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return p;
     }));
 
-    const newStructuredPresc: PatientPrescriptionRecord = {
-      id: `presc-${Date.now()}`,
-      patient_id: patientItem.id,
-      patient_name: patientItem.name,
-      doctor_name: docName,
-      prescription_date: prescDate || new Date().toISOString().slice(0, 10),
-      diagnosis: prescDiagnosis,
-      advice: prescAdvice,
-      items: prescMeds.map(m => ({
-        medicine_name: m.name,
-        dosage: m.dosage,
-        freq: m.freq,
-        duration: m.duration,
-        instructions: m.instructions,
-        dispensing_quantity: 10,
-        stock_unit: (m as any).stock_unit || "tablets",
-        dispensed: false
-      })),
-      created_at: new Date().toISOString()
-    };
+    const newStructuredPresc: PatientPrescriptionRecord = insertedPresc
+      ? {
+          id: insertedPresc.id,
+          patient_id: insertedPresc.patient_id,
+          patient_name: insertedPresc.patient_name,
+          doctor_name: insertedPresc.doctor_name,
+          prescription_date: insertedPresc.prescription_date,
+          diagnosis: insertedPresc.diagnosis,
+          advice: insertedPresc.advice,
+          items: Array.isArray(insertedPresc.items) ? insertedPresc.items : structuredItems,
+          created_at: insertedPresc.created_at,
+        }
+      : {
+          id: `presc-${Date.now()}`,
+          patient_id: patientItem.id,
+          patient_name: patientItem.name,
+          doctor_name: docName,
+          prescription_date: prescDateValue,
+          diagnosis: prescDiagnosis,
+          advice: prescAdvice,
+          items: structuredItems,
+          created_at: new Date().toISOString()
+        };
     setPatientPrescriptionsList(prev => [newStructuredPresc, ...prev]);
 
-    setPrescMeds([{ name: "", dosage: "", freq: "", duration: "", instructions: "" }]);
+    setPrescMeds([{ name: "", composition: "", dosage: "", freq: "", duration: "", instructions: "" }]);
     setPrescAdvice("");
     setPrescDiagnosis("");
 
@@ -4599,7 +4671,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           doctorName: currentData.doctorName,
           date: currentData.date,
           diagnosis: currentData.diagnosis,
-          medicines: currentData.medicines,
+          medicines: buildPrescriptionPdfMedicines(currentData.medicines),
           advice: currentData.advice,
           parseDosageFn: parseDosageString,
         });
@@ -4620,7 +4692,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     return () => {
       isCancelled = true;
     };
-  }, [showPrescriptionPreviewModal, activePrintPrescription, selectedPatientId, prescDoctor, prescDate, prescDiagnosis, prescMeds, prescAdvice, patients]);
+  }, [showPrescriptionPreviewModal, activePrintPrescription, selectedPatientId, prescDoctor, prescDate, prescDiagnosis, prescMeds, prescAdvice, patients, medicines]);
 
   // 3. Invoice live overlay generator
   useEffect(() => {
@@ -4663,7 +4735,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     doctorName?: string;
     date?: string;
     diagnosis?: string;
-    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string }>;
+    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string; composition?: string }>;
     advice?: string;
   }) => {
     const patientItem = patients.find(p => p.id === selectedPatientId);
@@ -4672,7 +4744,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    const medsToUse = customData?.medicines || prescMeds.filter(m => m.name.trim());
+    const medsToUse = buildPrescriptionPdfMedicines(customData?.medicines || prescMeds.filter(m => m.name.trim()));
     if (medsToUse.length === 0) {
       showToast("Please enter at least one medicine before printing.", "error");
       return;
@@ -4699,7 +4771,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     doctorName?: string;
     date?: string;
     diagnosis?: string;
-    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string }>;
+    medicines: Array<{ name: string; dosage: string; duration: string; instructions: string; strength?: string; composition?: string }>;
     advice?: string;
   }) => {
     const patientItem = patients.find(p => p.id === selectedPatientId);
@@ -4708,7 +4780,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    const medsToUse = customData?.medicines || prescMeds.filter(m => m.name.trim());
+    const medsToUse = buildPrescriptionPdfMedicines(customData?.medicines || prescMeds.filter(m => m.name.trim()));
     if (medsToUse.length === 0) {
       showToast("Please enter at least one medicine before downloading.", "error");
       return;
@@ -11957,24 +12029,37 @@ ${clinicName}`;
                                   copy[idx].name = selectedVal;
                                   const matched = matchedOption || medicines.find(m => m.name.toLowerCase() === selectedVal.toLowerCase());
                                   if (matched) {
+                                    copy[idx].composition = (matched.formulation || matched.description || getFormulationForMedicine(matched.name) || "").trim();
                                     (copy[idx] as any).medicine_id = matched.id;
                                     (copy[idx] as any).stock_unit = matched.stock_unit;
                                     (copy[idx] as any).dispensing_quantity = 10;
+                                  } else {
+                                    copy[idx].composition = getMedicineComposition(selectedVal);
                                   }
                                   setPrescMeds(copy);
                                 }}
                               />
                               {(() => {
                                 const matched = medicines.find(m => m.name.toLowerCase() === med.name.toLowerCase());
-                                if (!matched) return null;
-                                const cat = matched.category || getCategoryForMedicine(matched.name);
+                                const comp = getMedicineComposition(med.name, med.composition);
+                                if (!matched && !comp) return null;
+                                const cat = matched ? (matched.category || getCategoryForMedicine(matched.name)) : "";
                                 return (
-                                  <div className="flex items-center gap-1.5 pt-0.5 text-[10px] text-slate-500 font-medium">
-                                    <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 font-semibold">
-                                      {cat}
-                                    </span>
-                                    {matched.dosage_form && <span>• {matched.dosage_form}</span>}
-                                    {matched.stock_unit && <span className="capitalize">• {matched.stock_unit}</span>}
+                                  <div className="space-y-0.5 pt-0.5 text-[10px] text-slate-500 font-medium">
+                                    {comp && (
+                                      <p className="text-slate-600 dark:text-slate-300 font-medium leading-tight">
+                                        {comp}
+                                      </p>
+                                    )}
+                                    {matched && (
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 font-semibold">
+                                          {cat}
+                                        </span>
+                                        {matched.dosage_form && <span>• {matched.dosage_form}</span>}
+                                        {matched.stock_unit && <span className="capitalize">• {matched.stock_unit}</span>}
+                                      </div>
+                                    )}
                                   </div>
                                 );
                               })()}
@@ -12106,38 +12191,6 @@ ${clinicName}`;
                   <div className="flex flex-wrap gap-2.5 justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
                     <Button
                       type="button"
-                      onClick={() => {
-                        const patientItem = patients.find(p => p.id === selectedPatientId);
-                        if (!patientItem) {
-                          showToast("Please select a patient first.", "error");
-                          return;
-                        }
-                        setActivePrintPrescription({
-                          doctorName: prescDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-                          date: prescDate,
-                          diagnosis: prescDiagnosis,
-                          medicines: prescMeds.filter(m => m.name.trim()),
-                          advice: prescAdvice,
-                        });
-                        setShowPrescriptionPreviewModal(true);
-                      }}
-                      className="h-9 px-3.5 rounded border border-blue-600/40 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800 font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-                    >
-                      <Eye className="h-4 w-4" />
-                      Preview Template
-                    </Button>
-
-                    <Button
-                      type="button"
-                      onClick={() => handleDownloadPrescriptionPDF()}
-                      className="h-9 px-3.5 rounded border border-emerald-600/40 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-                    >
-                      <Download className="h-4 w-4" />
-                      Download PDF
-                    </Button>
-
-                    <Button
-                      type="button"
                       onClick={() => handlePrintPrescription()}
                       className="h-9 px-3.5 rounded border border-slate-900 bg-slate-900 text-white hover:bg-[#333333] hover:text-white font-semibold transition-colors duration-200 flex items-center gap-1.5 cursor-pointer shadow-xs"
                     >
@@ -12258,90 +12311,286 @@ ${clinicName}`;
                 {/* Prescriptions History list */}
                 <div className="bg-white dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xs text-xs font-semibold space-y-4">
                   <span className="font-bold text-sm block border-b pb-2 mb-2 text-slate-800 dark:text-white">Prescriptions Issued</span>
-                  {patientItem.prescriptions.length > 0 ? (
-                    patientItem.prescriptions.map((pr, idx) => {
-                      const medNameMatch = medicines.find(m => pr.toLowerCase().includes(m.name.toLowerCase()));
-                      const prescRec = patientPrescriptionsList.find(p => p.patient_id === selectedPatientId);
-                      const structItem = prescRec?.items?.[idx];
-                      const isDispensed = structItem?.dispensed ?? false;
+                  {(() => {
+                    const structuredRecords = patientPrescriptionsList.filter(
+                      pr => pr.patient_id === selectedPatientId || (patientItem.uuid && pr.patient_id === patientItem.uuid)
+                    );
 
-                      return (
-                        <div key={idx} className="p-3 border border-slate-100 dark:border-slate-800 bg-slate-50/20 dark:bg-slate-900/30 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="space-y-1">
-                            <span className="font-semibold text-slate-900 dark:text-white block">{pr}</span>
-                            {medNameMatch && (
-                              <div className="flex items-center gap-2 text-[10px]">
-                                <span className="text-slate-500 font-medium">Matched: {medNameMatch.name}</span>
-                                {renderStockStatusBadge(getMedicineStockStatus(medNameMatch))}
+                    // Subtract formatted lines covered by structured records so legacy string-only entries still display without duplicating
+                    const coveredCounts = new Map<string, number>();
+                    structuredRecords.forEach(rec => {
+                      (rec.items || []).forEach(it => {
+                        const line = formatPrescriptionDisplayLine(it);
+                        coveredCounts.set(line, (coveredCounts.get(line) || 0) + 1);
+                      });
+                    });
+
+                    const legacyEntries: { pr: string; originalIdx: number }[] = [];
+                    (patientItem.prescriptions || []).forEach((pr, originalIdx) => {
+                      const remainingCovered = coveredCounts.get(pr) || 0;
+                      if (remainingCovered > 0) {
+                        coveredCounts.set(pr, remainingCovered - 1);
+                      } else {
+                        legacyEntries.push({ pr, originalIdx });
+                      }
+                    });
+
+                    if (structuredRecords.length === 0 && legacyEntries.length === 0) {
+                      return <p className="text-slate-400 py-2 text-center">No prescriptions logged.</p>;
+                    }
+
+                    return (
+                      <div className="space-y-3">
+                        {structuredRecords.map((rec) => {
+                          const recItems = Array.isArray(rec.items) ? rec.items : [];
+                          const handleOpenStructuredViewPrint = () => {
+                            const meds = buildPrescriptionPdfMedicines(
+                              recItems.map(item => ({
+                                name: item.medicine_name,
+                                composition: item.composition,
+                                dosage: item.dosage || "",
+                                duration: item.duration || "",
+                                instructions: item.instructions || "",
+                              }))
+                            );
+                            setActivePrintPrescription({
+                              doctorName: rec.doctor_name || prescDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
+                              date: rec.prescription_date || "",
+                              diagnosis: rec.diagnosis || "",
+                              medicines: meds,
+                              advice: rec.advice || "",
+                            });
+                            setShowPrescriptionPreviewModal(true);
+                          };
+
+                          const handleDeleteStructuredPrescription = async () => {
+                            if (rec.id && !rec.id.startsWith("presc-")) {
+                              const { error: delErr } = await supabase
+                                .from("patient_prescriptions")
+                                .delete()
+                                .eq("id", rec.id);
+                              if (delErr) {
+                                showToast("Failed to delete prescription from database.", "error");
+                                return;
+                              }
+                            }
+
+                            const linesToRemove = new Map<string, number>();
+                            recItems.forEach(it => {
+                              const line = formatPrescriptionDisplayLine(it);
+                              linesToRemove.set(line, (linesToRemove.get(line) || 0) + 1);
+                            });
+                            const updatedPrescStrings = (patientItem.prescriptions || []).filter(line => {
+                              const rem = linesToRemove.get(line) || 0;
+                              if (rem > 0) {
+                                linesToRemove.set(line, rem - 1);
+                                return false;
+                              }
+                              return true;
+                            });
+
+                            await supabase
+                              .from("patients")
+                              .update({ prescriptions: updatedPrescStrings })
+                              .eq("patient_id", selectedPatientId);
+
+                            setPatientPrescriptionsList(prev => prev.filter(p => p.id !== rec.id));
+                            setPatients(prev => prev.map(p => p.id === selectedPatientId ? { ...p, prescriptions: updatedPrescStrings } : p));
+                            showToast("Prescription deleted.", "success");
+                          };
+
+                          return (
+                            <div key={rec.id} className="p-3.5 border border-slate-200 dark:border-slate-800 bg-slate-50/30 dark:bg-slate-900/30 rounded-xl space-y-2.5">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
+                                <div className="space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                                    <span className="font-bold text-slate-900 dark:text-white">
+                                      Date: {rec.prescription_date || "—"}
+                                    </span>
+                                    <span>
+                                      • {rec.doctor_name ? (rec.doctor_name.trim().toLowerCase().startsWith("dr.") ? rec.doctor_name.trim() : `Dr. ${rec.doctor_name.trim()}`) : "—"}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-semibold text-[10px]">
+                                      {recItems.length} Medicine{recItems.length === 1 ? "" : "s"}
+                                    </span>
+                                  </div>
+                                  {rec.diagnosis && (
+                                    <p className="text-[11px] text-slate-500 font-medium">
+                                      Diagnosis: <span className="text-slate-700 dark:text-slate-200">{rec.diagnosis}</span>
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={handleOpenStructuredViewPrint}
+                                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                                    title="Preview & print on official template"
+                                  >
+                                    <Eye className="h-3.5 w-3.5 text-blue-600" /> View / Print
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleDeleteStructuredPrescription}
+                                    className="text-red-500 hover:underline text-[11px]"
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
                               </div>
-                            )}
-                          </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const parsed = parsePrescriptionString(pr);
-                                setActivePrintPrescription({
-                                  doctorName: prescRec?.doctor_name || prescDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-                                  date: prescRec?.prescription_date || "",
-                                  diagnosis: prescRec?.diagnosis || "",
-                                  medicines: [parsed],
-                                  advice: prescRec?.advice || "",
-                                });
-                                setShowPrescriptionPreviewModal(true);
-                              }}
-                              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
-                              title="Preview & print on official template"
-                            >
-                              <Eye className="h-3.5 w-3.5 text-blue-600" /> View / Print
-                            </button>
+                              <div className="space-y-2">
+                                {recItems.map((structItem, itemIdx) => {
+                                  const medNameMatch = medicines.find(
+                                    m => m.id === structItem.medicine_id || m.name.toLowerCase() === structItem.medicine_name.toLowerCase()
+                                  );
+                                  const comp = getMedicineComposition(structItem.medicine_name, structItem.composition);
+                                  const isDispensed = structItem.dispensed ?? false;
 
-                            {isDispensed ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200">
-                                Dispensed
-                              </span>
-                            ) : (
-                              isOwner && (
+                                  return (
+                                    <div key={itemIdx} className="p-2.5 rounded-lg bg-white dark:bg-slate-950/50 border border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                      <div className="space-y-0.5">
+                                        <span className="font-semibold text-slate-900 dark:text-white block">
+                                          {structItem.medicine_name}
+                                        </span>
+                                        {comp && (
+                                          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal block">
+                                            {comp}
+                                          </span>
+                                        )}
+                                        <span className="text-[11px] text-slate-600 dark:text-slate-300 font-medium block">
+                                          {structItem.dosage}
+                                          {structItem.duration ? ` • ${structItem.duration}` : ""}
+                                          {structItem.instructions ? ` • ${structItem.instructions}` : ""}
+                                        </span>
+                                        {medNameMatch && (
+                                          <div className="flex items-center gap-2 text-[10px] pt-0.5">
+                                            {renderStockStatusBadge(getMedicineStockStatus(medNameMatch))}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        {isDispensed ? (
+                                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-400 border border-emerald-200">
+                                            Dispensed
+                                          </span>
+                                        ) : (
+                                          isOwner && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const matched = medNameMatch || medicines.find(m => m.name.toLowerCase() === structItem.medicine_name.toLowerCase());
+                                                setDispenseConfirmModal({
+                                                  prescriptionId: rec.id,
+                                                  itemIndex: itemIdx,
+                                                  patientName: patientItem.name,
+                                                  medicineName: structItem.medicine_name,
+                                                  medicineId: matched?.id,
+                                                  dispensingQty: structItem.dispensing_quantity || 10,
+                                                  stockUnit: matched?.stock_unit || structItem.stock_unit || "tablets",
+                                                  availableStock: matched?.available_quantity ?? null
+                                                });
+                                              }}
+                                              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                                            >
+                                              <Pill className="h-3.5 w-3.5" /> Dispense Medicine
+                                            </button>
+                                          )
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {legacyEntries.map(({ pr, originalIdx }) => {
+                          const medNameMatch = medicines.find(m => pr.toLowerCase().includes(m.name.toLowerCase()));
+                          const parsed = parsePrescriptionString(pr);
+                          const comp = getMedicineComposition(parsed.name);
+                          return (
+                            <div key={`legacy-${originalIdx}`} className="p-3 border border-slate-100 dark:border-slate-800 bg-slate-50/20 dark:bg-slate-900/30 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="space-y-1">
+                                <span className="font-semibold text-slate-900 dark:text-white block">{pr}</span>
+                                {comp && (
+                                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal block">{comp}</span>
+                                )}
+                                {medNameMatch && (
+                                  <div className="flex items-center gap-2 text-[10px]">
+                                    <span className="text-slate-500 font-medium">Matched: {medNameMatch.name}</span>
+                                    {renderStockStatusBadge(getMedicineStockStatus(medNameMatch))}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const medName = medNameMatch?.name || pr.split("(")[0].trim();
-                                    const matched = medNameMatch || medicines.find(m => m.name.toLowerCase() === medName.toLowerCase());
-                                    setDispenseConfirmModal({
-                                      prescriptionId: prescRec?.id || `presc-${selectedPatientId}`,
-                                      itemIndex: idx,
-                                      patientName: patientItem.name,
-                                      medicineName: medName,
-                                      medicineId: matched?.id,
-                                      dispensingQty: structItem?.dispensing_quantity || 10,
-                                      stockUnit: matched?.stock_unit || "tablets",
-                                      availableStock: matched?.available_quantity ?? null
+                                    setActivePrintPrescription({
+                                      doctorName: prescDoctor || patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
+                                      date: "",
+                                      diagnosis: "",
+                                      medicines: buildPrescriptionPdfMedicines([parsed]),
+                                      advice: "",
                                     });
+                                    setShowPrescriptionPreviewModal(true);
                                   }}
-                                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                                  title="Preview & print on official template"
                                 >
-                                  <Pill className="h-3.5 w-3.5" /> Dispense Medicine
+                                  <Eye className="h-3.5 w-3.5 text-blue-600" /> View / Print
                                 </button>
-                              )
-                            )}
 
-                            <button
-                              onClick={() => {
-                                setPatients(prev => prev.map(p => p.id === selectedPatientId ? { ...p, prescriptions: p.prescriptions.filter((_, i) => i !== idx) } : p));
-                                showToast("Prescription deleted.", "success");
-                              }}
-                              className="text-red-500 hover:underline text-[11px]"
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <p className="text-slate-400 py-2 text-center">No prescriptions logged.</p>
-                  )}
+                                {isOwner && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const medName = medNameMatch?.name || pr.split("(")[0].trim();
+                                      const matched = medNameMatch || medicines.find(m => m.name.toLowerCase() === medName.toLowerCase());
+                                      setDispenseConfirmModal({
+                                        prescriptionId: `presc-${selectedPatientId}`,
+                                        itemIndex: originalIdx,
+                                        patientName: patientItem.name,
+                                        medicineName: medName,
+                                        medicineId: matched?.id,
+                                        dispensingQty: 10,
+                                        stockUnit: matched?.stock_unit || "tablets",
+                                        availableStock: matched?.available_quantity ?? null
+                                      });
+                                    }}
+                                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                                  >
+                                    <Pill className="h-3.5 w-3.5" /> Dispense Medicine
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const updatedPrescStrings = patientItem.prescriptions.filter((_, i) => i !== originalIdx);
+                                    await supabase
+                                      .from("patients")
+                                      .update({ prescriptions: updatedPrescStrings })
+                                      .eq("patient_id", selectedPatientId);
+                                    setPatients(prev => prev.map(p => p.id === selectedPatientId ? { ...p, prescriptions: updatedPrescStrings } : p));
+                                    showToast("Prescription deleted.", "success");
+                                  }}
+                                  className="text-red-500 hover:underline text-[11px]"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* MODAL: INTERACTIVE ON-SCREEN PRESCRIPTION PREVIEW (OFFICIAL V.R. DENTAL CARE TEMPLATE) */}
@@ -12381,11 +12630,7 @@ ${clinicName}`;
                             </Button>
                             <Button
                               type="button"
-                              onClick={() => {
-                                setActivePrintPrescription(currentData);
-                                setActivePrintDoc("prescription");
-                                setTimeout(() => window.print(), 50);
-                              }}
+                              onClick={() => handlePrintPrescription(currentData)}
                               className="h-8 px-3 rounded text-xs bg-slate-900 hover:bg-slate-800 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs"
                             >
                               <Printer className="h-3.5 w-3.5" /> Print
@@ -18354,7 +18599,7 @@ ${clinicName}`;
                 doctorName={dataToPrint.doctorName}
                 date={dataToPrint.date}
                 diagnosis={dataToPrint.diagnosis}
-                medicines={dataToPrint.medicines}
+                medicines={buildPrescriptionPdfMedicines(dataToPrint.medicines)}
                 advice={dataToPrint.advice}
                 parseDosageFn={parseDosageString}
               />

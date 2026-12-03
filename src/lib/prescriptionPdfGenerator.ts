@@ -1,7 +1,8 @@
-import { PDFDocument, rgb, degrees, StandardFonts, PDFFont, RGB } from "pdf-lib";
+import { PDFDocument, PDFPage, rgb, degrees, StandardFonts, PDFFont, RGB } from "pdf-lib";
 import { loadTemplateBytes } from "./pdfTemplateLoader";
 import { wrapText, downloadPdfBytes, createPdfBlobUrl, printPdfBlob } from "./pdfUtils";
 import { getCleanMedicalAlert } from "./medicalAlertUtils";
+import { getFormulationForMedicine } from "./medicineCatalogue";
 
 export interface GeneratePrescriptionPdfOptions {
   patient: {
@@ -22,6 +23,7 @@ export interface GeneratePrescriptionPdfOptions {
   diagnosis?: string;
   medicines: Array<{
     name: string;
+    composition?: string;
     dosage: string;
     duration: string;
     instructions: string;
@@ -39,7 +41,77 @@ export interface GeneratePrescriptionPdfOptions {
 }
 
 /**
- * Generates the Prescription PDF bytes using strict PDF-overlay onto the replacement template (public/prescription.pdf).
+ * Wraps text strictly within maxWidth, breaking overly long tokens safely so
+ * cell text never spills across column borders.
+ */
+function wrapCellText(
+  text: string,
+  font: PDFFont,
+  fontSize: number,
+  maxWidth: number
+): string[] {
+  if (!text || !text.trim()) return [];
+  const rawLines = wrapText(text.trim(), font, fontSize, maxWidth);
+  const safeLines: string[] = [];
+
+  for (const line of rawLines) {
+    if (font.widthOfTextAtSize(line, fontSize) <= maxWidth) {
+      safeLines.push(line);
+      continue;
+    }
+    let chunk = "";
+    for (const ch of line) {
+      const test = chunk + ch;
+      if (chunk && font.widthOfTextAtSize(test, fontSize) > maxWidth) {
+        safeLines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk = test;
+      }
+    }
+    if (chunk) safeLines.push(chunk);
+  }
+  return safeLines;
+}
+
+/**
+ * Resolves display frequency ("Morning, Night") and meal timing ("After Meals")
+ * consistently with the clinical Prescription Builder checkboxes.
+ */
+function resolveDosageAndMealTiming(
+  dosageStr: string,
+  parseDosageFn?: GeneratePrescriptionPdfOptions["parseDosageFn"]
+): { frequency: string; mealTiming: string } {
+  const raw = (dosageStr || "").trim();
+  if (!raw) return { frequency: "-", mealTiming: "-" };
+
+  const parsed = parseDosageFn
+    ? parseDosageFn(raw)
+    : {
+        morning: raw.toLowerCase().includes("morning") || raw.includes("1-"),
+        afternoon: raw.toLowerCase().includes("afternoon") || raw.includes("-1-"),
+        night: raw.toLowerCase().includes("night") || raw.endsWith("-1"),
+        beforeMeals: raw.toLowerCase().includes("before"),
+        afterMeals: raw.toLowerCase().includes("after"),
+      };
+
+  const times: string[] = [];
+  if (parsed.morning) times.push("Morning");
+  if (parsed.afternoon) times.push("Afternoon");
+  if (parsed.night) times.push("Night");
+
+  const frequency = times.length > 0 ? times.join(", ") : raw;
+  let mealTiming = "-";
+  if (parsed.beforeMeals) mealTiming = "Before Meals";
+  else if (parsed.afterMeals) mealTiming = "After Meals";
+
+  return { frequency, mealTiming };
+}
+
+/**
+ * Generates the Prescription PDF bytes using strict PDF-overlay onto the original
+ * 32 Smiles template (public/prescription.pdf), rendering all medicines inside one
+ * unified continuous table with medicine name + composition underneath.
  */
 export async function generatePrescriptionPdfBytes(
   options: GeneratePrescriptionPdfOptions
@@ -57,34 +129,79 @@ export async function generatePrescriptionPdfBytes(
 
   const templateBytes = await loadTemplateBytes("prescription");
   const doc = await PDFDocument.load(templateBytes);
+  const templateSrcDoc = await PDFDocument.load(templateBytes);
+
   const helvetica = await doc.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const helveticaOblique = await doc.embedFont(StandardFonts.HelveticaOblique);
-  const textColor = rgb(0.08, 0.12, 0.2); // Crisp dark slate
 
-  const pages = doc.getPages();
-  const p1 = pages[0];
+  const textColor = rgb(0.08, 0.12, 0.2);
+  const subTextColor = rgb(0.28, 0.34, 0.42);
+  const primaryBlue = rgb(0.05, 0.22, 0.48);
+  const headerFill = rgb(0.92, 0.95, 0.99);
+  const headerBorder = rgb(0.18, 0.36, 0.62);
+  const cellBorder = rgb(0.68, 0.75, 0.85);
+  const zebraFill = rgb(0.975, 0.985, 0.996);
+  const whiteFill = rgb(1, 1, 1);
 
-  // Helper to draw text at visual portrait coordinates (X: left 0..595, Y: top 0..842)
-  const drawP1Text = (
+  const toPdfPt = (visX: number, visY_top: number) => ({
+    x: 841.68 - visY_top,
+    y: 595.08 - visX,
+  });
+
+  const drawTextAt = (
+    page: PDFPage,
     text: string,
     visX: number,
     visY_top: number,
     opts: { font?: PDFFont; size?: number; color?: RGB } = {}
   ) => {
     if (!text) return;
-    const font = opts.font || helvetica;
-    const size = opts.size || 9;
-    const color = opts.color || textColor;
-    const x = 841.68 - visY_top;
-    const y = 595.08 - visX;
-    p1.drawText(text, {
+    const { x, y } = toPdfPt(visX, visY_top);
+    page.drawText(text, {
       x,
       y,
-      size,
-      font,
-      color,
+      size: opts.size || 9,
+      font: opts.font || helvetica,
+      color: opts.color || textColor,
       rotate: degrees(270),
+    });
+  };
+
+  const drawRectAt = (
+    page: PDFPage,
+    visX: number,
+    visY_top: number,
+    visW: number,
+    visH: number,
+    opts: { color?: RGB; borderColor?: RGB; borderWidth?: number } = {}
+  ) => {
+    const x = 841.68 - (visY_top + visH);
+    const y = 595.08 - (visX + visW);
+    page.drawRectangle({
+      x,
+      y,
+      width: visH,
+      height: visW,
+      color: opts.color,
+      borderColor: opts.borderColor,
+      borderWidth: opts.borderWidth,
+    });
+  };
+
+  const drawLineAt = (
+    page: PDFPage,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    thickness: number = 0.5,
+    color: RGB = cellBorder
+  ) => {
+    page.drawLine({
+      start: toPdfPt(x1, y1),
+      end: toPdfPt(x2, y2),
+      thickness,
+      color,
     });
   };
 
@@ -98,160 +215,241 @@ export async function generatePrescriptionPdfBytes(
 
   const ageGenderStr = `${patient.age ? `${patient.age} Y` : ""} ${patient.gender ? `/ ${patient.gender}` : ""}`.trim();
   const medicalAlert = getCleanMedicalAlert(patient);
-
-  // ==========================================
-  // PAGE 1: PRESCRIPTION RECORD
-  // ==========================================
-
-  // 1. Patient Header Information
-  // Name (x: 78..450, y_top: 217) - 6 pt padding after printed 'Name :'
-  if (patient.name) {
-    drawP1Text(patient.name.trim(), 78, 217, { font: helveticaBold, size: 10 });
-  }
-
-  // Age / Sex (x: 96..450, y_top: 235) - 8 pt padding after printed 'Age / Sex :'
-  if (ageGenderStr) {
-    drawP1Text(ageGenderStr, 96, 235, { font: helveticaBold, size: 9.5 });
-  }
-
-  // Date (x: 500..575, y_top: 217)
-  if (displayDate) {
-    drawP1Text(displayDate, 500, 217, { font: helveticaBold, size: 9.5 });
-  }
-
-  // Next Appointment (x: 468..575, y_top: 248) - positioned on line below 'Next Appointment :'
   const nextApptStr = nextAppointment ? nextAppointment.trim() : "";
-  if (nextApptStr) {
-    drawP1Text(nextApptStr, 468, 248, { font: helveticaBold, size: 8.5 });
-  }
+  const docToPrint = doctorName ? doctorName.trim() : "";
 
-  // 2. Right-Hand Column: Diagnosis, Medical Alert, Advice, Doctor Signature
-  // Bounded within x = 468 to 575 (width = 107 pt)
-  let rightColY = 275;
+  const stampHeaderAndDoctor = (page: PDFPage, includeSidebarDetails: boolean) => {
+    if (patient.name) {
+      drawTextAt(page, patient.name.trim(), 78, 217, { font: helveticaBold, size: 10 });
+    }
+    if (ageGenderStr) {
+      drawTextAt(page, ageGenderStr, 96, 235, { font: helveticaBold, size: 9.5 });
+    }
+    if (displayDate) {
+      drawTextAt(page, displayDate, 500, 217, { font: helveticaBold, size: 9.5 });
+    }
+    if (nextApptStr) {
+      drawTextAt(page, nextApptStr, 468, 248, { font: helveticaBold, size: 8.5 });
+    }
 
-  if (diagnosis && diagnosis.trim()) {
-    drawP1Text("DIAGNOSIS:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
-    rightColY += 12;
-    const diagLines = wrapText(diagnosis.trim(), helvetica, 7.8, 107);
-    diagLines.slice(0, 5).forEach((line) => {
-      drawP1Text(line, 468, rightColY, { font: helvetica, size: 7.8 });
-      rightColY += 11;
+    if (includeSidebarDetails) {
+      let rightColY = 275;
+
+      if (diagnosis && diagnosis.trim()) {
+        drawTextAt(page, "DIAGNOSIS:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
+        rightColY += 12;
+        const diagLines = wrapCellText(diagnosis.trim(), helvetica, 7.8, 107);
+        diagLines.slice(0, 6).forEach((line) => {
+          drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.8 });
+          rightColY += 11;
+        });
+        rightColY += 6;
+      }
+
+      if (medicalAlert && medicalAlert.trim()) {
+        drawTextAt(page, "MEDICAL ALERT:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.8, 0.1, 0.1) });
+        rightColY += 12;
+        const alertLines = wrapCellText(medicalAlert.trim(), helvetica, 7.8, 107);
+        alertLines.slice(0, 5).forEach((line) => {
+          drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.8 });
+          rightColY += 11;
+        });
+        rightColY += 6;
+      }
+
+      const adviceText = advice ? advice.trim() : "";
+      if (adviceText) {
+        drawTextAt(page, "ADVICE & NOTES:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
+        rightColY += 12;
+        const adviceLines = wrapCellText(adviceText, helvetica, 7.5, 107);
+        adviceLines.slice(0, 12).forEach((line) => {
+          if (rightColY < 670) {
+            drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.5 });
+            rightColY += 10.5;
+          }
+        });
+      }
+    }
+
+    if (docToPrint) {
+      const docLines = wrapCellText(docToPrint, helveticaBold, 8, 120);
+      let docY = 682;
+      docLines.slice(0, 2).forEach((line) => {
+        drawTextAt(page, line, 466, docY, { font: helveticaBold, size: 8 });
+        docY += 10;
+      });
+      drawTextAt(page, "Consultant Dental Surgeon", 466, docY + 1, { font: helvetica, size: 7.5 });
+    }
+  };
+
+  // ==========================================
+  // UNIFIED CONTINUOUS MEDICINES TABLE (Under Rx)
+  // Visual Bounds: X = 28..454 (width = 426 pt), Y_top = 286..712
+  // ==========================================
+  const TABLE_LEFT = 28;
+  const TABLE_WIDTH = 426;
+  const TABLE_TOP_Y = 286;
+  const TABLE_BOTTOM_LIMIT = 712;
+  const HEADER_HEIGHT = 24;
+  const PAD_X = 4;
+  const PAD_TOP = 6;
+  const PAD_BOTTOM = 5;
+
+  const COLUMNS = [
+    { x: 28, w: 146, headerLines: ["Medicine Details"] },
+    { x: 174, w: 72, headerLines: ["Dosage /", "Frequency"] },
+    { x: 246, w: 58, headerLines: ["Meal", "Timing"] },
+    { x: 304, w: 52, headerLines: ["Duration"] },
+    { x: 356, w: 98, headerLines: ["Instructions"] },
+  ] as const;
+
+  const drawTableHeader = (page: PDFPage, startY: number): number => {
+    drawRectAt(page, TABLE_LEFT, startY, TABLE_WIDTH, HEADER_HEIGHT, {
+      color: headerFill,
+      borderColor: headerBorder,
+      borderWidth: 0.75,
     });
-    rightColY += 6;
-  }
 
-  if (medicalAlert && medicalAlert.trim()) {
-    drawP1Text("MEDICAL ALERT:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.8, 0.1, 0.1) });
-    rightColY += 12;
-    const alertLines = wrapText(medicalAlert.trim(), helvetica, 7.8, 107);
-    alertLines.slice(0, 4).forEach((line) => {
-      drawP1Text(line, 468, rightColY, { font: helvetica, size: 7.8 });
-      rightColY += 11;
-    });
-    rightColY += 6;
-  }
+    for (let i = 1; i < COLUMNS.length; i++) {
+      drawLineAt(page, COLUMNS[i].x, startY, COLUMNS[i].x, startY + HEADER_HEIGHT, 0.5, headerBorder);
+    }
 
-  const adviceText = advice ? advice.trim() : "";
-  if (adviceText) {
-    drawP1Text("ADVICE & NOTES:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
-    rightColY += 12;
-    const adviceLines = wrapText(adviceText, helvetica, 7.5, 107);
-    adviceLines.slice(0, 10).forEach((line) => {
-      if (rightColY < 670) {
-        drawP1Text(line, 468, rightColY, { font: helvetica, size: 7.5 });
-        rightColY += 10.5;
+    COLUMNS.forEach((col) => {
+      if (col.headerLines.length === 1) {
+        drawTextAt(page, col.headerLines[0], col.x + PAD_X, startY + 14.5, {
+          font: helveticaBold,
+          size: 7.5,
+          color: primaryBlue,
+        });
+      } else {
+        drawTextAt(page, col.headerLines[0], col.x + PAD_X, startY + 10.0, {
+          font: helveticaBold,
+          size: 7.2,
+          color: primaryBlue,
+        });
+        drawTextAt(page, col.headerLines[1], col.x + PAD_X, startY + 19.0, {
+          font: helveticaBold,
+          size: 7.2,
+          color: primaryBlue,
+        });
       }
     });
-  }
 
-  // Doctor Signature at bottom right
-  const docToPrint = doctorName ? doctorName.trim() : "";
-  if (docToPrint) {
-    drawP1Text(docToPrint, 468, 685, { font: helveticaBold, size: 8.5 });
-    drawP1Text("Consultant Dental Surgeon", 468, 698, { font: helvetica, size: 7.5 });
-  }
+    return startY + HEADER_HEIGHT;
+  };
 
-  // 3. Left-Hand Column: Prescribed Medicines (Under Rx Symbol)
-  // Region: x = 35 to 445 (width = 410 pt), y = 290 down to 700
-  let medY = 290;
+  let currentPage = doc.getPages()[0];
+  let nextInsertIndex = 1; // Insert continuation pages before Page 2 (Telugu instructions)
+  stampHeaderAndDoctor(currentPage, true);
 
-  if (medicines && medicines.length > 0) {
-    medicines.slice(0, 10).forEach((med, idx) => {
-      if (!med.name || !med.name.trim()) return;
-      if (medY > 685) return;
+  const validMedicines = (medicines || []).filter((m) => m.name && m.name.trim());
 
-      // Line 1: Number + Medicine Name + Strength
-      const numStr = `${idx + 1}.`;
-      drawP1Text(numStr, 35, medY, { font: helveticaBold, size: 9.5 });
+  if (validMedicines.length > 0) {
+    let tableY = drawTableHeader(currentPage, TABLE_TOP_Y);
 
-      const nameWithStrength = [med.name, med.strength].filter(Boolean).join(" ");
-      drawP1Text(nameWithStrength, 55, medY, {
-        font: helveticaBold,
-        size: 9.5,
-        color: rgb(0.01, 0.22, 0.45),
+    for (let idx = 0; idx < validMedicines.length; idx++) {
+      const med = validMedicines[idx];
+      const fullMedName = [med.name.trim(), med.strength?.trim()].filter(Boolean).join(" ");
+      const composition = (med.composition || getFormulationForMedicine(med.name) || "").trim();
+      const { frequency, mealTiming } = resolveDosageAndMealTiming(med.dosage, parseDosageFn);
+      const durationStr = med.duration?.trim() || "-";
+      const instructionsStr = med.instructions?.trim() || "-";
+
+      const nameLines = wrapCellText(fullMedName, helveticaBold, 8, COLUMNS[0].w - PAD_X * 2);
+      const compLines = composition
+        ? wrapCellText(composition, helvetica, 7, COLUMNS[0].w - PAD_X * 2)
+        : [];
+      const freqLines = wrapCellText(frequency, helvetica, 7.5, COLUMNS[1].w - PAD_X * 2);
+      const mealLines = wrapCellText(mealTiming, helvetica, 7.5, COLUMNS[2].w - PAD_X * 2);
+      const durLines = wrapCellText(durationStr, helvetica, 7.5, COLUMNS[3].w - PAD_X * 2);
+      const instrLines = wrapCellText(instructionsStr, helvetica, 7.5, COLUMNS[4].w - PAD_X * 2);
+
+      const col0Height =
+        nameLines.length * 9.5 + (compLines.length > 0 ? 2 + compLines.length * 8.5 : 0);
+      const col1Height = Math.max(1, freqLines.length) * 9.5;
+      const col2Height = Math.max(1, mealLines.length) * 9.5;
+      const col3Height = Math.max(1, durLines.length) * 9.5;
+      const col4Height = Math.max(1, instrLines.length) * 9.5;
+
+      const maxContentH = Math.max(col0Height, col1Height, col2Height, col3Height, col4Height);
+      const rowHeight = Math.max(22, maxContentH + PAD_TOP + PAD_BOTTOM);
+
+      // Continue cleanly onto a cloned template page if row exceeds bottom boundary
+      if (tableY + rowHeight > TABLE_BOTTOM_LIMIT) {
+        const [contPage] = templateSrcDoc ? await doc.copyPages(templateSrcDoc, [0]) : [currentPage];
+        if (contPage !== currentPage) {
+          doc.insertPage(nextInsertIndex, contPage);
+          nextInsertIndex++;
+          currentPage = contPage;
+          stampHeaderAndDoctor(currentPage, false);
+          tableY = drawTableHeader(currentPage, TABLE_TOP_Y);
+        }
+      }
+
+      // Draw row background and unified table cell borders
+      drawRectAt(currentPage, TABLE_LEFT, tableY, TABLE_WIDTH, rowHeight, {
+        color: idx % 2 === 1 ? zebraFill : whiteFill,
+        borderColor: cellBorder,
+        borderWidth: 0.5,
       });
 
-      // Quantity right-aligned on line 1 if available
-      if (med.quantity) {
-        const qtyStr = `Qty: ${med.quantity}`;
-        const qW = helveticaBold.widthOfTextAtSize(qtyStr, 8.5);
-        drawP1Text(qtyStr, 440 - qW, medY, {
+      for (let c = 1; c < COLUMNS.length; c++) {
+        drawLineAt(currentPage, COLUMNS[c].x, tableY, COLUMNS[c].x, tableY + rowHeight, 0.5, cellBorder);
+      }
+
+      // Col 1: Medicine Name (bold) + Composition underneath (untruncated)
+      let cellY = tableY + PAD_TOP + 6;
+      nameLines.forEach((line) => {
+        drawTextAt(currentPage, line, COLUMNS[0].x + PAD_X, cellY, {
           font: helveticaBold,
-          size: 8.5,
-          color: rgb(0.3, 0.35, 0.4),
+          size: 8,
+          color: textColor,
         });
-      }
-
-      medY += 13;
-
-      // Line 2: Dosage Schedule & Timing
-      let dosageDisplay = med.dosage || "";
-      let timingDisplay = "";
-
-      if (parseDosageFn && med.dosage) {
-        const parsed = parseDosageFn(med.dosage);
-        const m = parsed.morning ? "1" : "0";
-        const a = parsed.afternoon ? "1" : "0";
-        const n = parsed.night ? "1" : "0";
-        dosageDisplay = `${m} - ${a} - ${n}`;
-        if (parsed.beforeMeals) timingDisplay = "Before Food";
-        else if (parsed.afterMeals) timingDisplay = "After Food";
-      }
-
-      const scheduleParts = [
-        dosageDisplay ? `[ ${dosageDisplay} ]` : "",
-        timingDisplay ? `(${timingDisplay})` : "",
-        med.duration ? `Duration: ${med.duration}` : "",
-      ].filter(Boolean);
-
-      if (scheduleParts.length > 0) {
-        drawP1Text(scheduleParts.join("   •   "), 55, medY, {
-          font: helveticaBold,
-          size: 8.5,
-          color: rgb(0.15, 0.25, 0.35),
-        });
-        medY += 12;
-      }
-
-      // Line 3: Specific Instructions / Remarks
-      if (med.instructions && med.instructions.trim()) {
-        const instrLines = wrapText(med.instructions.trim(), helveticaOblique, 8, 385);
-        instrLines.slice(0, 2).forEach((iLine) => {
-          drawP1Text(`Note: ${iLine}`, 55, medY, {
-            font: helveticaOblique,
-            size: 8,
-            color: rgb(0.35, 0.4, 0.45),
+        cellY += 9.5;
+      });
+      if (compLines.length > 0) {
+        cellY += 2;
+        compLines.forEach((line) => {
+          drawTextAt(currentPage, line, COLUMNS[0].x + PAD_X, cellY, {
+            font: helvetica,
+            size: 7,
+            color: subTextColor,
           });
-          medY += 10.5;
+          cellY += 8.5;
         });
       }
 
-      // Space between medicines
-      medY += 8;
-    });
-  }
+      // Col 2: Dosage / Frequency
+      let fY = tableY + PAD_TOP + 6;
+      (freqLines.length > 0 ? freqLines : ["-"]).forEach((line) => {
+        drawTextAt(currentPage, line, COLUMNS[1].x + PAD_X, fY, { font: helvetica, size: 7.5 });
+        fY += 9.5;
+      });
 
-  // Page 2: Telugu post-extraction care instructions (preserved untouched)
+      // Col 3: Meal Timing
+      let mY = tableY + PAD_TOP + 6;
+      (mealLines.length > 0 ? mealLines : ["-"]).forEach((line) => {
+        drawTextAt(currentPage, line, COLUMNS[2].x + PAD_X, mY, { font: helvetica, size: 7.5 });
+        mY += 9.5;
+      });
+
+      // Col 4: Duration
+      let dY = tableY + PAD_TOP + 6;
+      (durLines.length > 0 ? durLines : ["-"]).forEach((line) => {
+        drawTextAt(currentPage, line, COLUMNS[3].x + PAD_X, dY, { font: helvetica, size: 7.5 });
+        dY += 9.5;
+      });
+
+      // Col 5: Instructions
+      let iY = tableY + PAD_TOP + 6;
+      (instrLines.length > 0 ? instrLines : ["-"]).forEach((line) => {
+        drawTextAt(currentPage, line, COLUMNS[4].x + PAD_X, iY, { font: helvetica, size: 7.5 });
+        iY += 9.5;
+      });
+
+      tableY += rowHeight;
+    }
+  }
 
   return await doc.save();
 }

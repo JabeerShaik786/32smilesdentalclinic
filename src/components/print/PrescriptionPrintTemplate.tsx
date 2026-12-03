@@ -2,6 +2,7 @@
 
 import React from "react";
 import { getCleanMedicalAlert } from "@/lib/medicalAlertUtils";
+import { getFormulationForMedicine } from "@/lib/medicineCatalogue";
 
 export interface PrescriptionPrintData {
   patient: {
@@ -18,9 +19,11 @@ export interface PrescriptionPrintData {
   };
   doctorName?: string;
   date?: string;
+  nextAppointment?: string;
   diagnosis?: string;
   medicines: Array<{
     name: string;
+    composition?: string;
     dosage: string;
     duration: string;
     instructions: string;
@@ -37,76 +40,73 @@ export interface PrescriptionPrintData {
 }
 
 /**
- * Protected 32 Smiles Dental Clinic Prescription Print & Screen Layout
- * Preserves the exact 32 Smiles prescription structure, typography,
- * clinic details, medicine table layout, instructions, and signature block.
+ * 32 Smiles Dental Clinic Prescription Print Fallback Layout
+ * Preserves the exact Sri Sai 32 Smiles Dental Clinic header, contact info,
+ * unified continuous medicine table with composition underneath medicine name,
+ * and A4 multi-page table header repetition for browser printing.
  */
 export const PrescriptionPrintTemplate: React.FC<PrescriptionPrintData> = ({
   patient,
-  doctorName = "Doctor / Dentist",
+  doctorName = "",
   date,
+  nextAppointment = "",
   diagnosis = "",
   medicines = [],
   advice = "",
   parseDosageFn,
 }) => {
   const displayDate = date || new Date().toISOString().split("T")[0];
-  const ageGender = `${patient.age ? `${patient.age} Y` : ""} ${patient.gender || ""}`.trim();
+  const ageGender = `${patient.age ? `${patient.age} Y` : ""} ${patient.gender ? `/ ${patient.gender}` : ""}`.trim();
   const medicalAlert = getCleanMedicalAlert(patient);
 
   return (
-    <div className="a4-print-page bg-white text-slate-900 p-6 sm:p-8 max-w-[210mm] mx-auto text-xs space-y-6 font-sans select-text shadow-sm border border-slate-300 print:border-none print:shadow-none print:p-0">
-      {/* Clinic Header */}
-      <div className="border-b-2 border-slate-800 pb-4 mb-4 flex justify-between items-start">
-        <div className="space-y-1">
-          <h1 className="text-xl font-bold text-blue-900 tracking-tight">
-            32 Smiles Dental Clinic
-          </h1>
-          <p className="text-xs text-slate-600 font-medium">
-            32 Smiles Dental Clinic, Main Road
-          </p>
-          <p className="text-xs text-slate-800 font-bold">PH: +91 98765 43210</p>
+    <div className="a4-print-page bg-white text-slate-900 p-6 sm:p-8 max-w-[210mm] mx-auto text-xs space-y-5 font-sans select-text shadow-sm border border-slate-300 print:border-none print:shadow-none print:p-0">
+      {/* Authentic 32 Smiles Clinic Header */}
+      <div className="border-b-2 border-[#1e3a8a] pb-3 mb-3 space-y-2">
+        <div className="flex justify-between items-start gap-4">
+          <div className="space-y-0.5">
+            <p className="text-sm font-bold text-[#1e3a8a]">
+              Dr. N. Shravan Krishna, <span className="text-xs font-semibold">B.D.S.</span>
+            </p>
+            <p className="text-[11px] font-semibold text-[#1e3a8a]">
+              Consultant Dental Surgeon / Implantologist
+            </p>
+          </div>
+          <div className="text-right text-[11px] text-[#1e3a8a] font-semibold">
+            <p>Consulting Hours: Morning 9 A.M. to 1 P.M.</p>
+            <p>Evening 4 P.M. to 9 P.M.</p>
+          </div>
         </div>
-        <div className="text-right space-y-1">
-          <span className="text-lg font-black text-blue-900 uppercase tracking-wider block">
-            PRESCRIPTION
+        <div className="bg-[#1e3a8a] text-white px-3 py-1.5 rounded flex items-center justify-between">
+          <span className="text-sm font-black tracking-wide uppercase">
+            SRI SAI 32 SMILES DENTAL CLINIC
           </span>
-          <p className="text-xs text-slate-600 font-medium">Date: {displayDate}</p>
+          <span className="text-[11px] font-semibold">
+            Pillaraya Street, Yanam - 533 464 | Mobile: 81431 48485, Ph: 2321553
+          </span>
         </div>
       </div>
 
-      {/* Patient & Doctor Details Card */}
-      <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 grid grid-cols-2 gap-x-6 gap-y-2 text-xs">
+      {/* Patient & Appointment Details */}
+      <div className="border-b border-slate-300 pb-3 grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
         <div>
-          <span className="font-bold text-slate-700">Patient Name: </span>
+          <span className="font-bold text-[#1e3a8a]">Name : </span>
           <span className="font-semibold text-slate-900">{patient.name}</span>
         </div>
-        <div>
-          <span className="font-bold text-slate-700">Doctor: </span>
-          <span className="font-semibold text-slate-900">{doctorName}</span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-700">Patient ID: </span>
-          <span className="font-semibold text-slate-900">{patient.id}</span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-700">Prescription Date: </span>
+        <div className="text-right">
+          <span className="font-bold text-[#1e3a8a]">Date : </span>
           <span className="font-semibold text-slate-900">{displayDate}</span>
         </div>
-        {ageGender ? (
-          <div>
-            <span className="font-bold text-slate-700">Age / Gender: </span>
-            <span className="font-semibold text-slate-900">{ageGender}</span>
-          </div>
-        ) : null}
-        {patient.phone ? (
-          <div>
-            <span className="font-bold text-slate-700">Contact: </span>
-            <span className="font-semibold text-slate-900">{patient.phone}</span>
-          </div>
-        ) : null}
+        <div>
+          <span className="font-bold text-[#1e3a8a]">Age / Sex : </span>
+          <span className="font-semibold text-slate-900">{ageGender || "-"}</span>
+        </div>
+        <div className="text-right">
+          <span className="font-bold text-[#1e3a8a]">Next Appointment : </span>
+          <span className="font-semibold text-slate-900">{nextAppointment || "-"}</span>
+        </div>
         {medicalAlert ? (
-          <div className="col-span-2 mt-1 pt-1 border-t border-slate-200">
+          <div className="col-span-2 pt-1 text-[11px]">
             <span className="font-bold text-rose-700">Medical Alert: </span>
             <span className="font-semibold text-slate-900">{medicalAlert}</span>
           </div>
@@ -115,36 +115,37 @@ export const PrescriptionPrintTemplate: React.FC<PrescriptionPrintData> = ({
 
       {/* Diagnosis Notes */}
       {diagnosis.trim() ? (
-        <div className="space-y-1.5">
-          <h3 className="font-bold text-sm text-blue-900 uppercase tracking-wide border-b border-slate-200 pb-1">
-            Diagnosis / Clinical Notes
+        <div className="space-y-1">
+          <h3 className="font-bold text-xs text-[#1e3a8a] uppercase tracking-wide">
+            Diagnosis
           </h3>
-          <p className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed pl-1">
+          <p className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
             {diagnosis.trim()}
           </p>
         </div>
       ) : null}
 
-      {/* Medicines Prescribed Table */}
+      {/* Unified Continuous Medicines Table */}
       {medicines.length > 0 ? (
         <div className="space-y-2">
-          <h3 className="font-bold text-sm text-blue-900 uppercase tracking-wide border-b border-slate-200 pb-1">
-            Medicines Prescribed
-          </h3>
+          <div className="text-lg font-serif font-bold text-[#1e3a8a]">Rx</div>
           <table className="w-full border-collapse border border-slate-300 text-xs">
-            <thead>
-              <tr className="bg-blue-900 text-white">
-                <th className="border border-slate-300 px-2.5 py-1.5 text-center w-8">#</th>
-                <th className="border border-slate-300 px-3 py-1.5 text-left font-bold">
-                  Medicine Name
+            <thead className="[display:table-header-group]">
+              <tr className="bg-[#eef4fb] text-[#0f295c]">
+                <th className="border border-slate-300 px-3 py-2 text-left font-bold">
+                  Medicine Details
                 </th>
-                <th className="border border-slate-300 px-3 py-1.5 text-left">
+                <th className="border border-slate-300 px-3 py-2 text-left font-bold">
                   Dosage / Frequency
                 </th>
-                <th className="border border-slate-300 px-3 py-1.5 text-left">Meal Timing</th>
-                <th className="border border-slate-300 px-3 py-1.5 text-left">Duration</th>
-                <th className="border border-slate-300 px-3 py-1.5 text-left">
-                  Special Instructions
+                <th className="border border-slate-300 px-3 py-2 text-left font-bold">
+                  Meal Timing
+                </th>
+                <th className="border border-slate-300 px-3 py-2 text-left font-bold">
+                  Duration
+                </th>
+                <th className="border border-slate-300 px-3 py-2 text-left font-bold">
+                  Instructions
                 </th>
               </tr>
             </thead>
@@ -170,28 +171,33 @@ export const PrescriptionPrintTemplate: React.FC<PrescriptionPrintData> = ({
                 if (parsed.beforeMeals) mealStr = "Before Meals";
                 else if (parsed.afterMeals) mealStr = "After Meals";
 
+                const fullMedName = [med.name?.trim(), med.strength?.trim()].filter(Boolean).join(" ");
+                const composition = (med.composition || getFormulationForMedicine(med.name || "") || "").trim();
+
                 return (
                   <tr
                     key={idx}
-                    className={idx % 2 === 0 ? "bg-white" : "bg-slate-50/80"}
+                    className={`${idx % 2 === 0 ? "bg-white" : "bg-slate-50/70"} [break-inside:avoid]`}
                   >
-                    <td className="border border-slate-300 px-2.5 py-2 text-center font-medium">
-                      {idx + 1}
+                    <td className="border border-slate-300 px-3 py-2 align-top">
+                      <div className="font-bold text-slate-900">{fullMedName || "-"}</div>
+                      {composition ? (
+                        <div className="text-[11px] text-slate-600 font-normal mt-0.5 leading-snug">
+                          {composition}
+                        </div>
+                      ) : null}
                     </td>
-                    <td className="border border-slate-300 px-3 py-2 font-bold text-slate-900">
-                      {med.name.trim() || "-"}
-                    </td>
-                    <td className="border border-slate-300 px-3 py-2 text-slate-800">
+                    <td className="border border-slate-300 px-3 py-2 text-slate-800 align-top">
                       {timeStr}
                     </td>
-                    <td className="border border-slate-300 px-3 py-2 text-slate-800">
+                    <td className="border border-slate-300 px-3 py-2 text-slate-800 align-top">
                       {mealStr}
                     </td>
-                    <td className="border border-slate-300 px-3 py-2 text-slate-800">
-                      {med.duration.trim() || "-"}
+                    <td className="border border-slate-300 px-3 py-2 text-slate-800 align-top">
+                      {med.duration?.trim() || "-"}
                     </td>
-                    <td className="border border-slate-300 px-3 py-2 text-slate-800">
-                      {med.instructions.trim() || "-"}
+                    <td className="border border-slate-300 px-3 py-2 text-slate-800 align-top">
+                      {med.instructions?.trim() || "-"}
                     </td>
                   </tr>
                 );
@@ -203,11 +209,11 @@ export const PrescriptionPrintTemplate: React.FC<PrescriptionPrintData> = ({
 
       {/* Doctor Advice / Instructions */}
       {advice.trim() ? (
-        <div className="space-y-1.5">
-          <h3 className="font-bold text-sm text-blue-900 uppercase tracking-wide border-b border-slate-200 pb-1">
-            Doctor Advice / Instructions
+        <div className="space-y-1">
+          <h3 className="font-bold text-xs text-[#1e3a8a] uppercase tracking-wide">
+            Advice & Notes
           </h3>
-          <p className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed pl-1">
+          <p className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
             {advice.trim()}
           </p>
         </div>
@@ -215,11 +221,11 @@ export const PrescriptionPrintTemplate: React.FC<PrescriptionPrintData> = ({
 
       {/* Doctor Signature Block */}
       <div className="pt-8 flex justify-end">
-        <div className="text-right space-y-6">
-          <p className="text-xs font-bold text-slate-900">Doctor: {doctorName}</p>
-          <p className="text-xs text-slate-700">
-            Signature: __________________________
-          </p>
+        <div className="text-right space-y-1">
+          {doctorName ? (
+            <p className="text-xs font-bold text-slate-900">{doctorName}</p>
+          ) : null}
+          <p className="text-[11px] text-slate-700">Consultant Dental Surgeon</p>
         </div>
       </div>
     </div>

@@ -25,6 +25,8 @@ export interface MedicineSelectOption {
   category?: string;
   dosage_form?: string;
   stock_unit?: string;
+  formulation?: string;
+  description?: string;
   is_active?: boolean;
 }
 
@@ -123,7 +125,8 @@ export const MedicineCategorySelector: React.FC<MedicineCategorySelectorProps> =
       const nameMatch = m.name.toLowerCase().includes(query);
       const catMatch = m.category?.toLowerCase().includes(query);
       const formMatch = m.dosage_form?.toLowerCase().includes(query);
-      return nameMatch || catMatch || formMatch;
+      const compMatch = (m.formulation || m.description || "").toLowerCase().includes(query);
+      return nameMatch || catMatch || formMatch || compMatch;
     });
   }, [activeMedicines, searchQuery]);
 
@@ -262,6 +265,11 @@ export const MedicineCategorySelector: React.FC<MedicineCategorySelectorProps> =
                     >
                       <div className="flex flex-col min-w-0 pr-2">
                         <span className="truncate font-medium">{med.name}</span>
+                        {(med.formulation || med.description) && (
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                            {med.formulation || med.description}
+                          </span>
+                        )}
                         <div className="flex items-center gap-1.5 mt-0.5">
                           <span className="text-[9px] px-1 py-0.2 rounded bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                             {cat}
@@ -319,6 +327,11 @@ export const MedicineCategorySelector: React.FC<MedicineCategorySelectorProps> =
                       >
                         <div className="flex flex-col min-w-0 pr-2">
                           <span className="truncate font-medium">{med.name}</span>
+                          {(med.formulation || med.description) && (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {med.formulation || med.description}
+                            </span>
+                          )}
                           {med.dosage_form && (
                             <span className="text-[10px] text-slate-400">
                               {med.dosage_form}
