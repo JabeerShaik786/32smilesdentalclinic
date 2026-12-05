@@ -1,4 +1,4 @@
-import { PDFDocument, PDFPage, rgb, degrees, StandardFonts, PDFFont, RGB } from "pdf-lib";
+import { PDFDocument, PDFPage, rgb, StandardFonts, PDFFont, RGB } from "pdf-lib";
 import { loadTemplateBytes } from "./pdfTemplateLoader";
 import { wrapText, downloadPdfBytes, createPdfBlobUrl, printPdfBlob } from "./pdfUtils";
 import { getCleanMedicalAlert } from "./medicalAlertUtils";
@@ -143,9 +143,9 @@ export async function generatePrescriptionPdfBytes(
   const zebraFill = rgb(0.975, 0.985, 0.996);
   const whiteFill = rgb(1, 1, 1);
 
-  const toPdfPt = (visX: number, visY_top: number) => ({
-    x: 841.68 - visY_top,
-    y: 595.08 - visX,
+  const toPdfPt = (page: PDFPage, visX: number, visY_top: number) => ({
+    x: visX,
+    y: page.getSize().height - visY_top,
   });
 
   const drawTextAt = (
@@ -156,14 +156,13 @@ export async function generatePrescriptionPdfBytes(
     opts: { font?: PDFFont; size?: number; color?: RGB } = {}
   ) => {
     if (!text) return;
-    const { x, y } = toPdfPt(visX, visY_top);
+    const { x, y } = toPdfPt(page, visX, visY_top);
     page.drawText(text, {
       x,
       y,
       size: opts.size || 9,
       font: opts.font || helvetica,
       color: opts.color || textColor,
-      rotate: degrees(270),
     });
   };
 
@@ -175,13 +174,12 @@ export async function generatePrescriptionPdfBytes(
     visH: number,
     opts: { color?: RGB; borderColor?: RGB; borderWidth?: number } = {}
   ) => {
-    const x = 841.68 - (visY_top + visH);
-    const y = 595.08 - (visX + visW);
+    const pageH = page.getSize().height;
     page.drawRectangle({
-      x,
-      y,
-      width: visH,
-      height: visW,
+      x: visX,
+      y: pageH - (visY_top + visH),
+      width: visW,
+      height: visH,
       color: opts.color,
       borderColor: opts.borderColor,
       borderWidth: opts.borderWidth,
@@ -198,8 +196,8 @@ export async function generatePrescriptionPdfBytes(
     color: RGB = cellBorder
   ) => {
     page.drawLine({
-      start: toPdfPt(x1, y1),
-      end: toPdfPt(x2, y2),
+      start: toPdfPt(page, x1, y1),
+      end: toPdfPt(page, x2, y2),
       thickness,
       color,
     });
@@ -219,39 +217,43 @@ export async function generatePrescriptionPdfBytes(
   const docToPrint = doctorName ? doctorName.trim() : "";
 
   const stampHeaderAndDoctor = (page: PDFPage, includeSidebarDetails: boolean) => {
+    // Left patient info: Name: (y=157.7..171.8), Age / Sex : (y=174.8..188.8)
     if (patient.name) {
-      drawTextAt(page, patient.name.trim(), 78, 217, { font: helveticaBold, size: 10 });
+      drawTextAt(page, patient.name.trim(), 55, 169, { font: helveticaBold, size: 10 });
     }
     if (ageGenderStr) {
-      drawTextAt(page, ageGenderStr, 96, 235, { font: helveticaBold, size: 9.5 });
+      drawTextAt(page, ageGenderStr, 77, 186, { font: helveticaBold, size: 9.5 });
     }
+
+    // Right sidebar: Date : (cover printed dots cleanly), Next Appointmnet : (under label)
     if (displayDate) {
-      drawTextAt(page, displayDate, 500, 217, { font: helveticaBold, size: 9.5 });
+      drawRectAt(page, 496, 154, 86, 15, { color: whiteFill });
+      drawTextAt(page, displayDate, 500, 165, { font: helveticaBold, size: 9.5 });
     }
     if (nextApptStr) {
-      drawTextAt(page, nextApptStr, 468, 248, { font: helveticaBold, size: 8.5 });
+      drawTextAt(page, nextApptStr, 461, 199, { font: helveticaBold, size: 8.5 });
     }
 
     if (includeSidebarDetails) {
-      let rightColY = 275;
+      let rightColY = 222;
 
       if (diagnosis && diagnosis.trim()) {
-        drawTextAt(page, "DIAGNOSIS:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
+        drawTextAt(page, "DIAGNOSIS:", 461, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
         rightColY += 12;
-        const diagLines = wrapCellText(diagnosis.trim(), helvetica, 7.8, 107);
+        const diagLines = wrapCellText(diagnosis.trim(), helvetica, 7.8, 122);
         diagLines.slice(0, 6).forEach((line) => {
-          drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.8 });
+          drawTextAt(page, line, 461, rightColY, { font: helvetica, size: 7.8 });
           rightColY += 11;
         });
         rightColY += 6;
       }
 
       if (medicalAlert && medicalAlert.trim()) {
-        drawTextAt(page, "MEDICAL ALERT:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.8, 0.1, 0.1) });
+        drawTextAt(page, "MEDICAL ALERT:", 461, rightColY, { font: helveticaBold, size: 8, color: rgb(0.8, 0.1, 0.1) });
         rightColY += 12;
-        const alertLines = wrapCellText(medicalAlert.trim(), helvetica, 7.8, 107);
+        const alertLines = wrapCellText(medicalAlert.trim(), helvetica, 7.8, 122);
         alertLines.slice(0, 5).forEach((line) => {
-          drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.8 });
+          drawTextAt(page, line, 461, rightColY, { font: helvetica, size: 7.8 });
           rightColY += 11;
         });
         rightColY += 6;
@@ -259,12 +261,12 @@ export async function generatePrescriptionPdfBytes(
 
       const adviceText = advice ? advice.trim() : "";
       if (adviceText) {
-        drawTextAt(page, "ADVICE & NOTES:", 468, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
+        drawTextAt(page, "ADVICE & NOTES:", 461, rightColY, { font: helveticaBold, size: 8, color: rgb(0.01, 0.32, 0.68) });
         rightColY += 12;
-        const adviceLines = wrapCellText(adviceText, helvetica, 7.5, 107);
-        adviceLines.slice(0, 12).forEach((line) => {
-          if (rightColY < 670) {
-            drawTextAt(page, line, 468, rightColY, { font: helvetica, size: 7.5 });
+        const adviceLines = wrapCellText(adviceText, helvetica, 7.5, 122);
+        adviceLines.slice(0, 14).forEach((line) => {
+          if (rightColY < 695) {
+            drawTextAt(page, line, 461, rightColY, { font: helvetica, size: 7.5 });
             rightColY += 10.5;
           }
         });
@@ -272,35 +274,36 @@ export async function generatePrescriptionPdfBytes(
     }
 
     if (docToPrint) {
-      const docLines = wrapCellText(docToPrint, helveticaBold, 8, 120);
-      let docY = 682;
+      const docLines = wrapCellText(docToPrint, helveticaBold, 8, 124);
+      let docY = 716;
       docLines.slice(0, 2).forEach((line) => {
-        drawTextAt(page, line, 466, docY, { font: helveticaBold, size: 8 });
+        drawTextAt(page, line, 461, docY, { font: helveticaBold, size: 8 });
         docY += 10;
       });
-      drawTextAt(page, "Consultant Dental Surgeon", 466, docY + 1, { font: helvetica, size: 7.5 });
+      drawTextAt(page, "Consultant Dental Surgeon", 461, docY + 1, { font: helvetica, size: 7.5 });
     }
   };
 
   // ==========================================
   // UNIFIED CONTINUOUS MEDICINES TABLE (Under Rx)
-  // Visual Bounds: X = 28..454 (width = 426 pt), Y_top = 286..712
+  // Visual Bounds: X = 14..446 (width = 432 pt), Y_top = 232..752
+  // Vertical divider in template is at X = 454.4; bottom line at Y = 765.1
   // ==========================================
-  const TABLE_LEFT = 28;
-  const TABLE_WIDTH = 426;
-  const TABLE_TOP_Y = 286;
-  const TABLE_BOTTOM_LIMIT = 712;
+  const TABLE_LEFT = 14;
+  const TABLE_WIDTH = 432;
+  const TABLE_TOP_Y = 232;
+  const TABLE_BOTTOM_LIMIT = 752;
   const HEADER_HEIGHT = 24;
   const PAD_X = 4;
   const PAD_TOP = 6;
   const PAD_BOTTOM = 5;
 
   const COLUMNS = [
-    { x: 28, w: 146, headerLines: ["Medicine Details"] },
-    { x: 174, w: 72, headerLines: ["Dosage /", "Frequency"] },
-    { x: 246, w: 58, headerLines: ["Meal", "Timing"] },
-    { x: 304, w: 52, headerLines: ["Duration"] },
-    { x: 356, w: 98, headerLines: ["Instructions"] },
+    { x: 14, w: 148, headerLines: ["Medicine Details"] },
+    { x: 162, w: 74, headerLines: ["Dosage /", "Frequency"] },
+    { x: 236, w: 58, headerLines: ["Meal", "Timing"] },
+    { x: 294, w: 52, headerLines: ["Duration"] },
+    { x: 346, w: 100, headerLines: ["Instructions"] },
   ] as const;
 
   const drawTableHeader = (page: PDFPage, startY: number): number => {

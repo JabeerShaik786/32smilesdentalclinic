@@ -1,4 +1,4 @@
-import { PDFDocument, rgb, degrees, StandardFonts, PDFFont, RGB } from "pdf-lib";
+import { PDFDocument, rgb, StandardFonts, PDFFont, RGB } from "pdf-lib";
 import { loadTemplateBytes } from "./pdfTemplateLoader";
 import { wrapText, downloadPdfBytes, createPdfBlobUrl, printPdfBlob } from "./pdfUtils";
 
@@ -67,13 +67,23 @@ function getToothColIndex(fdi: number): { quadrant: number; colIdx: number } | n
   return null;
 }
 
-// FDI conversion from 1-32 index if needed
+// FDI conversion from 1-32 Odontogram index
 const INDEX_TO_FDI: Record<number, number> = {
   1: 18, 2: 17, 3: 16, 4: 15, 5: 14, 6: 13, 7: 12, 8: 11,
   9: 21, 10: 22, 11: 23, 12: 24, 13: 25, 14: 26, 15: 27, 16: 28,
   17: 38, 18: 37, 19: 36, 20: 35, 21: 34, 22: 33, 23: 32, 24: 31,
   25: 41, 26: 42, 27: 43, 28: 44, 29: 45, 30: 46, 31: 47, 32: 48
 };
+
+/**
+ * Resolves a stored dentalChart key (canonical 1..32 Odontogram index) to its FDI tooth number.
+ * Uses INDEX_TO_FDI first so indices 11..32 never collide with FDI numbers 11..32.
+ */
+function resolveFdiFromChartKey(num: number): number {
+  if (!Number.isFinite(num)) return 0;
+  if (INDEX_TO_FDI[num]) return INDEX_TO_FDI[num];
+  return getToothColIndex(num) ? num : 0;
+}
 
 function shortenToothStatus(status: string): string {
   if (!status) return "";
@@ -120,8 +130,9 @@ export async function generateCaseSheetPdfBytes(
 
   const pages = doc.getPages();
   const p1 = pages[0];
+  const { height: p1H } = p1.getSize();
 
-  // Helper to draw text at visual portrait coordinates (X: left 0..595, Y: top 0..842)
+  // Helper to draw text at upright portrait coordinates (X: left 0..595.32, Y: top 0..841.92)
   const drawP1Text = (
     text: string,
     visX: number,
@@ -132,15 +143,12 @@ export async function generateCaseSheetPdfBytes(
     const font = opts.font || helvetica;
     const size = opts.size || 9;
     const color = opts.color || textColor;
-    const x = 841.68 - visY_top;
-    const y = 595.08 - visX;
     p1.drawText(text, {
-      x,
-      y,
+      x: visX,
+      y: p1H - visY_top,
       size,
       font,
       color,
-      rotate: degrees(270),
     });
   };
 
@@ -158,56 +166,57 @@ export async function generateCaseSheetPdfBytes(
   // PAGE 1: PATIENT & CLINICAL RECORD
   // ==========================================
 
-  // 1. Case No & Date (underline at 173.3 pt, 175.7 pt)
+  // 1. Case No & Date (underlines at y=128.6 and y=130.5)
   const caseNo = patient.id ? patient.id.trim() : "";
   if (caseNo) {
-    drawP1Text(caseNo, 80, 168, { font: helveticaBold, size: 9.5 });
+    drawP1Text(caseNo, 60, 126, { font: helveticaBold, size: 9 });
   }
   if (displayDate) {
-    drawP1Text(displayDate, 470, 170, { font: helveticaBold, size: 9.5 });
+    drawP1Text(displayDate, 493, 128, { font: helveticaBold, size: 9 });
   }
 
-  // 2. Name & Age/Sex (underline at 194.9 pt)
+  // 2. Name & Age/Sex (underlines at y=155.1 and y=152.8)
   if (patient.name) {
-    drawP1Text(patient.name.trim(), 135, 189, { font: helveticaBold, size: 10 });
+    drawP1Text(patient.name.trim(), 120, 152, { font: helveticaBold, size: 10 });
   }
   const ageGenderStr = `${patient.age ? `${patient.age} Y` : ""} ${patient.gender ? `/ ${patient.gender}` : ""}`.trim();
   if (ageGenderStr) {
-    drawP1Text(ageGenderStr, 490, 189, { font: helveticaBold, size: 9.5 });
+    drawP1Text(ageGenderStr, 515, 150, { font: helveticaBold, size: 9 });
   }
 
-  // 3. Address (two underline fields: line 1 underline at 215 pt, line 2 underline at 235 pt)
+  // 3. Address (line 1 underline at y=178.4, line 2 underline at y=199.0)
   if (patient.address) {
-    const addressLines = wrapText(patient.address.trim(), helvetica, 9, 490);
+    const addressLines = wrapText(patient.address.trim(), helvetica, 9, 510);
     if (addressLines[0]) {
-      drawP1Text(addressLines[0], 80, 210, { font: helvetica, size: 9 });
+      drawP1Text(addressLines[0], 60, 175.5, { font: helvetica, size: 9 });
     }
     if (addressLines[1]) {
-      drawP1Text(addressLines.slice(1).join(", "), 28, 230, { font: helvetica, size: 9 });
+      drawP1Text(addressLines.slice(1).join(", "), 18, 196, { font: helvetica, size: 9 });
     }
   }
 
-  // 4. Contact: Mobile, Phone (O), Email (underline at 254.9 pt)
+  // 4. Contact: Mobile, Phone (O), Email (underlines at y=225.9 / y=226.3)
   if (patient.phone) {
-    drawP1Text(patient.phone.trim(), 68, 246, { font: helvetica, size: 9 });
+    drawP1Text(patient.phone.trim(), 60, 223, { font: helvetica, size: 9 });
   }
   const offPhone = (patient as any).officePhone || "";
   if (offPhone) {
-    drawP1Text(offPhone.trim(), 320, 246, { font: helvetica, size: 9 });
+    drawP1Text(offPhone.trim(), 310, 223, { font: helvetica, size: 9 });
   }
   if (patient.email) {
-    drawP1Text(patient.email.trim(), 455, 246, { font: helvetica, size: 8.5 });
+    const emailWrapped = wrapText(patient.email.trim(), helvetica, 8, 122)[0] || patient.email.trim();
+    drawP1Text(emailWrapped, 455, 223.5, { font: helvetica, size: 8 });
   }
 
-  // 5. Occupation & Referred by (underlines at 275 pt and 295 pt)
+  // 5. Occupation & Referred by (underlines at y=250.5 and y=273.4)
   if (patient.occupation) {
-    drawP1Text(patient.occupation.trim(), 160, 268, { font: helvetica, size: 9 });
+    drawP1Text(patient.occupation.trim(), 150, 247.5, { font: helvetica, size: 9 });
   }
   if (patient.refDoctor) {
-    drawP1Text(patient.refDoctor.trim(), 95, 288, { font: helvetica, size: 9 });
+    drawP1Text(patient.refDoctor.trim(), 80, 270.5, { font: helvetica, size: 9 });
   }
 
-  // 6. Medical History Indicators: 1. B.P., 2. Diabetic, 3. Pregnancy
+  // 6. Medical History Indicators: 1. B.P., 2. Diabetic, 3. Pregnancy (y=316.7..328.7)
   const condsLower = medicalHistoryConditions.map(c => c.toLowerCase());
   const medNotesLower = (patient.medicalNotes || "").toLowerCase();
 
@@ -217,109 +226,120 @@ export async function generateCaseSheetPdfBytes(
 
   const bpVal = patient.bp || (isBP ? "Yes" : "");
   if (bpVal) {
-    drawP1Text(bpVal, 65, 345, { font: helveticaBold, size: 9, color: isBP ? rgb(0.8, 0.1, 0.1) : textColor });
+    drawP1Text(bpVal, 68, 326, { font: helveticaBold, size: 9, color: isBP ? rgb(0.8, 0.1, 0.1) : textColor });
   }
 
   const diabVal = patient.diabetic || (isDiabetic ? "Yes" : "");
   if (diabVal) {
-    drawP1Text(diabVal, 345, 345, { font: helveticaBold, size: 9, color: isDiabetic ? rgb(0.8, 0.1, 0.1) : textColor });
+    drawP1Text(diabVal, 335, 326, { font: helveticaBold, size: 9, color: isDiabetic ? rgb(0.8, 0.1, 0.1) : textColor });
   }
 
   const pregValue = patient.pregnancy || (isPreg ? "Yes" : "");
   if (pregValue) {
-    drawP1Text(pregValue, 515, 345, { font: helveticaBold, size: 9, color: textColor });
+    drawP1Text(pregValue, 526, 326, { font: helveticaBold, size: 9, color: textColor });
   }
 
-  // 7. Medical History Table (4 Columns, content y: 405 to 438)
-  // Col 1: Medications
+  // 7. Medical History Table (4 Columns, data boxes y=389.6..445.9)
+  // Col 1: Medications (x=25..163)
   if (currentMedications && currentMedications.trim()) {
-    const medLines = wrapText(currentMedications.trim(), helvetica, 8, 120);
-    medLines.slice(0, 3).forEach((line, i) => {
-      drawP1Text(line, 35, 412 + i * 11, { font: helvetica, size: 8 });
+    const medLines = wrapText(currentMedications.trim(), helvetica, 8, 124);
+    medLines.slice(0, 4).forEach((line, i) => {
+      drawP1Text(line, 31, 403 + i * 11, { font: helvetica, size: 8 });
     });
   }
 
-  // Col 2: Allergies
+  // Col 2: Allergies (x=163..301)
   const allergyList: string[] = [];
   if (patient.allergies) allergyList.push(patient.allergies);
   medicalHistoryConditions.forEach(c => {
     if (c.toLowerCase().includes("allerg") && !allergyList.includes(c)) allergyList.push(c);
   });
   if (allergyList.length > 0) {
-    const allergyLines = wrapText(allergyList.join(", "), helvetica, 8, 120);
-    allergyLines.slice(0, 3).forEach((line, i) => {
-      drawP1Text(line, 165, 412 + i * 11, { font: helvetica, size: 8 });
+    const allergyLines = wrapText(allergyList.join(", "), helvetica, 8, 124);
+    allergyLines.slice(0, 4).forEach((line, i) => {
+      drawP1Text(line, 169, 403 + i * 11, { font: helvetica, size: 8 });
     });
   }
 
-  // Col 3: Surgeries / Hospitalization
+  // Col 3: Surgeries / Hospitalization (x=301..439)
   const surgText = patient.surgeries || medicalHistoryOthers || "";
   if (surgText && surgText.trim()) {
-    const surgLines = wrapText(surgText.trim(), helvetica, 8, 120);
-    surgLines.slice(0, 3).forEach((line, i) => {
-      drawP1Text(line, 295, 412 + i * 11, { font: helvetica, size: 8 });
+    const surgLines = wrapText(surgText.trim(), helvetica, 8, 124);
+    surgLines.slice(0, 4).forEach((line, i) => {
+      drawP1Text(line, 307, 403 + i * 11, { font: helvetica, size: 8 });
     });
   }
 
-  // Col 4: Habits
+  // Col 4: Habits (x=439..577)
   if (patient.habits && patient.habits.trim()) {
-    const habitLines = wrapText(patient.habits.trim(), helvetica, 8, 130);
-    habitLines.slice(0, 3).forEach((line, i) => {
-      drawP1Text(line, 425, 412 + i * 11, { font: helvetica, size: 8 });
+    const habitLines = wrapText(patient.habits.trim(), helvetica, 8, 124);
+    habitLines.slice(0, 4).forEach((line, i) => {
+      drawP1Text(line, 445, 403 + i * 11, { font: helvetica, size: 8 });
     });
   }
 
-  // 8. Chief Complaint
+  // 8. Chief Complaint (open space y=462..530 above Past Dental History)
   if (chiefComplaint && chiefComplaint.trim()) {
-    const chiefLines = wrapText(chiefComplaint.trim(), helvetica, 8.5, 545);
+    const chiefLines = wrapText(chiefComplaint.trim(), helvetica, 8.5, 550);
     chiefLines.slice(0, 4).forEach((line, i) => {
-      drawP1Text(line, 25, 475 + i * 13, { font: helvetica, size: 8.5 });
+      drawP1Text(line, 20, 474 + i * 13, { font: helvetica, size: 8.5 });
     });
   }
 
-  // 9. Tooth Chart Annotations
-  // 16 Columns centers across visual width from x=82 to 508 (col width = 26.625)
+  // 9. Tooth Chart Annotations (16 Columns across x=33.4..573.1, width ~33.7pt each)
   const colCenters = [
-    95.3, 121.9, 148.6, 175.2, 201.8, 228.4, 255.1, 281.7,
-    308.3, 335.0, 361.6, 388.2, 414.8, 441.5, 468.1, 494.7
+    50.25, 83.95, 117.65, 151.4, 185.15, 218.8, 252.45, 286.15,
+    319.9, 353.7, 387.5, 421.25, 454.95, 488.75, 522.55, 556.25
   ];
 
   if (patient.dentalChart && typeof patient.dentalChart === "object") {
     Object.entries(patient.dentalChart).forEach(([key, val]) => {
       const num = Number(key);
-      const fdi = num > 10 && num < 50 ? num : (INDEX_TO_FDI[num] || 0);
+      const fdi = resolveFdiFromChartKey(num);
       if (!fdi) return;
 
       const mapping = getToothColIndex(fdi);
       if (!mapping) return;
 
-      const valStr = Array.isArray(val) ? val.join(", ") : String(val || "");
-      const shortCode = shortenToothStatus(valStr);
+      const valParts = Array.isArray(val)
+        ? val.map(String)
+        : String(val || "").split(/\s*\|\s*/).filter(Boolean);
+      const shortCodes = Array.from(new Set(valParts.map(shortenToothStatus).filter(Boolean)));
+      const shortCode = shortCodes.join("/");
       if (!shortCode) return;
 
+      let fontSize = 7;
+      let textToDraw = shortCode;
+      while (fontSize > 5.2 && helveticaBold.widthOfTextAtSize(textToDraw, fontSize) > 30) {
+        fontSize -= 0.5;
+      }
+      if (helveticaBold.widthOfTextAtSize(textToDraw, fontSize) > 31) {
+        textToDraw = shortCodes[0] || textToDraw.slice(0, 6);
+      }
+
       const cx = colCenters[mapping.colIdx];
-      const w = helveticaBold.widthOfTextAtSize(shortCode, 7);
+      const w = helveticaBold.widthOfTextAtSize(textToDraw, fontSize);
 
       if (mapping.quadrant === 1 || mapping.quadrant === 2) {
-        // Upper row: y_top = 566
-        drawP1Text(shortCode, cx - w / 2, 566, {
+        // Upper annotation row (y=556.6..580.6, above printed FDI 18..28)
+        drawP1Text(textToDraw, cx - w / 2, 571, {
           font: helveticaBold,
-          size: 7,
+          size: fontSize,
           color: rgb(0.7, 0.1, 0.1),
         });
       } else {
-        // Lower row: y_top = 638
-        drawP1Text(shortCode, cx - w / 2, 638, {
+        // Lower annotation row (y=628.7..651.0, below printed FDI 48..38)
+        drawP1Text(textToDraw, cx - w / 2, 642, {
           font: helveticaBold,
-          size: 7,
+          size: fontSize,
           color: rgb(0.7, 0.1, 0.1),
         });
       }
     });
   }
 
-  // 10. Treatment Plan & Clinical Notes
-  let planY = 680;
+  // 10. Treatment Plan & Clinical Notes (below Treatment Plan: at y=653.9..665.9)
+  let planY = 678;
   const fullPlanText = [
     treatmentAdvised ? `Treatment Advised: ${treatmentAdvised}` : "",
     intraOralExam ? `Intra Oral Examination: ${intraOralExam}` : "",
@@ -329,19 +349,21 @@ export async function generateCaseSheetPdfBytes(
   const planContent = fullPlanText ? fullPlanText.trim() : "";
   if (planContent) {
     for (const rawLine of planContent.split("\n")) {
-      const wrapped = wrapText(rawLine, helvetica, 8.5, 545);
+      const wrapped = wrapText(rawLine, helvetica, 8.5, 550);
       for (const wLine of wrapped) {
-        if (planY > 750) break;
-        drawP1Text(wLine, 25, planY, { font: helvetica, size: 8.5 });
+        if (planY > 772) break;
+        drawP1Text(wLine, 20, planY, { font: helvetica, size: 8.5 });
         planY += 13;
       }
     }
   }
 
-  // 11. Doctor signature
+  // 11. Doctor signature (above "Signature of Doctor" at x=415.6..526.7, y=786.9)
   const docSign = doctorName ? doctorName.trim() : "";
   if (docSign) {
-    drawP1Text(docSign, 430, 758, { font: helveticaBold, size: 8.5 });
+    const signWidth = helveticaBold.widthOfTextAtSize(docSign, 8.5);
+    const signX = Math.max(360, 471 - signWidth / 2);
+    drawP1Text(docSign, signX, 780, { font: helveticaBold, size: 8.5 });
   }
 
   // ==========================================
@@ -349,8 +371,9 @@ export async function generateCaseSheetPdfBytes(
   // ==========================================
   if (pages.length > 1) {
     const p2 = pages[1];
+    const { height: p2H } = p2.getSize();
 
-    // Helper to draw text on Page 2 matching landscape table orientation (degrees(180))
+    // Helper to draw text on Page 2 matching upright landscape coordinates (841.92 x 595.32)
     const drawP2Text = (
       text: string,
       visX: number,
@@ -361,24 +384,25 @@ export async function generateCaseSheetPdfBytes(
       const font = opts.font || helvetica;
       const size = opts.size || 8;
       const color = opts.color || textColor;
-      const x = 841.68 - visY_top;
-      const y = 595.08 - visX;
       p2.drawText(text, {
-        x,
-        y,
+        x: visX,
+        y: p2H - visY_top,
         size,
         font,
         color,
-        rotate: degrees(180),
       });
     };
 
-    // 1. Cost Estimate Table (13 rows along X: rowX = 520.0 - idx * 16.5)
+    // 1. Cost Estimate Table (15 data rows y=75.0..302.2)
+    const costRowStarts = [
+      75.0, 90.1, 105.3, 120.4, 135.6, 150.7, 165.9, 181.0,
+      196.2, 211.4, 226.5, 241.6, 256.7, 272.0, 287.1
+    ];
     let computedTotal = 0;
     const finalCostItems = costItems || [];
 
-    finalCostItems.slice(0, 13).forEach((item, idx) => {
-      const rowX = 520.0 - idx * 16.5;
+    finalCostItems.slice(0, costRowStarts.length).forEach((item, idx) => {
+      const rowBaselineY = costRowStarts[idx] + 11.2;
       const sNoStr = String(item.sNo || idx + 1);
       const costStr = typeof item.cost === "number"
         ? item.cost.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -387,60 +411,73 @@ export async function generateCaseSheetPdfBytes(
       const numVal = typeof item.cost === "number" ? item.cost : parseFloat(costStr.replace(/[^0-9.]/g, "")) || 0;
       computedTotal += numVal;
 
-      // S.No. (Y ~ 78)
-      drawP2Text(sNoStr, rowX, 78, { font: helvetica, size: 7.5 });
+      // S.No. (x=36.0..89.7, center 62.8)
+      const sNoW = helvetica.widthOfTextAtSize(sNoStr, 7.5);
+      drawP2Text(sNoStr, 62.8 - sNoW / 2, rowBaselineY, { font: helvetica, size: 7.5 });
 
-      // Treatment (Y ~ 100, fits up to 34 chars)
-      const trStr = item.treatment.length > 34 ? item.treatment.slice(0, 33) + "…" : item.treatment;
-      drawP2Text(trStr, rowX, 100, { font: helvetica, size: 7.5 });
+      // Treatment (x=89.7..309.6)
+      const trWrapped = wrapText(item.treatment || "", helvetica, 7.5, 206);
+      const trStr = trWrapped.length > 1 ? `${trWrapped[0]}…` : (trWrapped[0] || "");
+      drawP2Text(trStr, 95, rowBaselineY, { font: helvetica, size: 7.5 });
 
-      // Cost (Y ~ 320)
-      drawP2Text(costStr, rowX, 320, { font: helveticaBold, size: 7.5 });
+      // Cost (x=309.6..401.9, right-aligned at 396)
+      const costW = helveticaBold.widthOfTextAtSize(costStr, 7.5);
+      drawP2Text(costStr, Math.max(314, 396 - costW), rowBaselineY, { font: helveticaBold, size: 7.5 });
     });
 
-    // Total Cost Row (rowX = 275.0, Y ~ 320)
+    // Total Cost Row (y=302.2..317.5, Cost col x=309.6..401.9)
     if (totalEstimate || computedTotal > 0) {
       const totalCostStr = totalEstimate
         ? (typeof totalEstimate === "number" ? totalEstimate.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(totalEstimate))
         : computedTotal.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-      drawP2Text(totalCostStr, 275.0, 320, { font: helveticaBold, size: 8 });
+      const totW = helveticaBold.widthOfTextAtSize(totalCostStr, 8);
+      drawP2Text(totalCostStr, Math.max(314, 396 - totW), 313, { font: helveticaBold, size: 8 });
     }
 
-    // 2. Consent Date & Time, and Patient Signature
+    // 2. Consent Date & Time (Date & Time: x=36..94.8, y=548.7..559.8) & Patient Signature
     if (displayDate) {
-      drawP2Text(displayDate, 40, 135, { font: helveticaBold, size: 8.5 });
+      drawP2Text(displayDate, 100, 557.5, { font: helveticaBold, size: 8.5 });
     }
     if (patient.name) {
-      drawP2Text(patient.name.trim(), 55, 260, { font: helveticaBold, size: 8.5 });
+      drawP2Text(patient.name.trim(), 287, 543, { font: helveticaBold, size: 8.5 });
     }
 
-    // 3. Treatment Done Table (16 rows along X: rowX = 520.0 - idx * 31.5)
-    // Populated strictly from patient's actual completed treatment history
+    // 3. Treatment Done / Remarks Table (16 rows on Right Side: x=438.6..820.3)
+    const remarkRowStarts = [
+      65.2, 94.2, 123.4, 152.4, 181.6, 210.6, 239.8, 268.9,
+      298.0, 327.1, 356.2, 385.3, 412.3, 441.3, 470.5, 499.5
+    ];
     const treatmentsToUse = completedTreatments || treatmentRemarks || [];
     const validCompleted = treatmentsToUse.filter(t => !t.stage || t.stage.toLowerCase() === "completed");
 
-    validCompleted.slice(0, 16).forEach((v, idx) => {
-      const rowX = 520.0 - idx * 31.5;
+    validCompleted.slice(0, remarkRowStarts.length).forEach((v, idx) => {
+      const rowTop = remarkRowStarts[idx];
       const dateStr = v.date || "";
       const treatStr = v.treatmentDone || v.name || v.treatment || "";
       const remStr = v.remarks || v.notes || "";
 
-      // Date column (Y ~ 455)
+      // Col 1: S. No (x=438.6..488.0)
+      const rowNumStr = String(idx + 1);
+      const rowNumW = helvetica.widthOfTextAtSize(rowNumStr, 7.5);
+      drawP2Text(rowNumStr, 463.3 - rowNumW / 2, rowTop + 17, { font: helvetica, size: 7.5 });
+
+      // Col 2: Treatment date (x=488.0..688.9) -> Date + Treatment Name
       if (dateStr) {
-        drawP2Text(dateStr, rowX, 455, { font: helvetica, size: 7.5 });
+        drawP2Text(dateStr, 494, rowTop + 12.5, { font: helveticaBold, size: 7.5 });
       }
-
-      // Treatment Done column (Y ~ 515, fits up to 40 chars)
       if (treatStr) {
-        const treatTrimmed = treatStr.length > 40 ? treatStr.slice(0, 39) + "…" : treatStr;
-        drawP2Text(treatTrimmed, rowX, 515, { font: helveticaBold, size: 7.5 });
+        const treatY = dateStr ? rowTop + 23 : rowTop + 17;
+        const treatLine = wrapText(treatStr, helvetica, 7.5, 188)[0] || treatStr;
+        drawP2Text(treatLine, 494, treatY, { font: helvetica, size: 7.5 });
       }
 
-      // Remarks column (Y ~ 712, fits up to 22 chars)
+      // Col 3: Remarks (x=688.9..820.3)
       if (remStr) {
-        const remTrimmed = remStr.length > 22 ? remStr.slice(0, 21) + "…" : remStr;
-        drawP2Text(remTrimmed, rowX, 712, { font: helvetica, size: 7.5 });
+        const remLines = wrapText(remStr, helvetica, 7.5, 120);
+        remLines.slice(0, 2).forEach((rLine, rIdx) => {
+          drawP2Text(rLine, 694, rowTop + 12.5 + rIdx * 10.5, { font: helvetica, size: 7.5 });
+        });
       }
     });
   }

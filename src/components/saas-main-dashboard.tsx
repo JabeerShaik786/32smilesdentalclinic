@@ -460,6 +460,24 @@ const ALL_TEETH: ToothConfig[] = [
   { index: 32, fdi: 48, x: 83, y: 274, rotation: 90, type: 'molar', labelX: 51, labelY: 270 }
 ];
 
+/**
+ * Resolves a tooth key from `dentalChart` (canonical 1..32 Odontogram index first)
+ * or direct FDI tooth number (> 32 fallback) to the shared `ALL_TEETH` definition.
+ */
+export function resolveToothFromChartKey(num: number): ToothConfig | undefined {
+  return ALL_TEETH.find(t => t.index === num) || ALL_TEETH.find(t => t.fdi === num);
+}
+
+/**
+ * Resolves a stored `treatments.tooth_number` (canonical FDI, with fallback for legacy 1..32 index)
+ * to its true FDI tooth number.
+ */
+export function resolveFdiFromTreatmentTooth(num: number): number {
+  const isFdi = ALL_TEETH.some(t => t.fdi === num);
+  if (isFdi) return num;
+  return ALL_TEETH.find(t => t.index === num)?.fdi || num;
+}
+
 export const formatTo12h = (timeStr: string): string => {
   if (!timeStr) return "";
   const trimmed = timeStr.trim();
@@ -1267,7 +1285,7 @@ export function formatTreatmentAdvisedFromChart(dentalChart: Record<number, stri
 
   activeEntries.forEach(([toothIdxStr, val]) => {
     const toothNum = Number(toothIdxStr);
-    const toothObj = ALL_TEETH.find(t => t.index === toothNum);
+    const toothObj = resolveToothFromChartKey(toothNum);
     const fdi = toothObj?.fdi || toothNum;
     const treatmentList = parseToothTreatments(val);
 
@@ -1350,7 +1368,7 @@ const Odontogram: React.FC<OdontogramProps> = ({
           <line x1="50" y1="250" x2="350" y2="250" className="stroke-slate-200/60 dark:stroke-slate-800/60 stroke-[1]" strokeDasharray="4 4" />
 
           {ALL_TEETH.map((tooth) => {
-            const rawVal = chartData[tooth.index];
+            const rawVal = chartData[tooth.index] ?? (tooth.fdi > 32 ? chartData[tooth.fdi] : undefined);
             const treatmentList = parseToothTreatments(rawVal);
             const primaryConfig = treatmentList.length > 0 ? getTreatmentColorConfig(treatmentList[0]) : null;
             const allConfigs = treatmentList.map(t => getTreatmentColorConfig(t)).filter((c): c is TreatmentColorConfig => c !== null);
@@ -4156,7 +4174,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           const taLines: string[] = [];
           if (patTreatments.length > 0) {
             patTreatments.forEach(t => {
-              const toothInfo = t.tooth ? ` — Tooth #${t.tooth}` : "";
+              const resolvedFdi = t.tooth ? resolveFdiFromTreatmentTooth(Number(t.tooth)) : undefined;
+              const toothInfo = resolvedFdi ? ` — Tooth #${resolvedFdi}` : "";
               taLines.push(`${t.name}${toothInfo}`);
             });
           }
@@ -4675,7 +4694,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       doctor_id: doctorUuid,
       name: chartTreatmentName.trim(),
       stage: chartStatus,
-      tooth_number: chartSelectedTooth,
+      tooth_number: toothObj?.fdi || chartSelectedTooth,
       cost: Number(chartCost) || 0,
       diagnosis: chartDiagnosis.trim() || null,
       notes: chartNotes.trim() || null,
@@ -7185,7 +7204,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         doctor_id: consultDocUuid,
         name: appt.treatment,
         stage: "Completed",
-        tooth_number: consultSelectedTooth || null,
+        tooth_number: consultSelectedTooth ? (ALL_TEETH.find(t => t.index === consultSelectedTooth)?.fdi || consultSelectedTooth) : null,
         cost: treatmentCost,
         notes: consultNotes.trim() || null,
         treatment_date: getTodayKolkataDbDate()
@@ -11598,8 +11617,9 @@ ${clinicName}`;
 
                                       activeEntries.forEach(([toothIdxStr, val]) => {
                                         const toothNum = Number(toothIdxStr);
-                                        const toothObj = ALL_TEETH.find(t => t.index === toothNum);
+                                        const toothObj = resolveToothFromChartKey(toothNum);
                                         const fdi = toothObj?.fdi || toothNum;
+                                        const canonicalIndex = toothObj?.index ?? toothNum;
                                         const treatmentList = parseToothTreatments(val);
 
                                         treatmentList.forEach(statusStr => {
@@ -11617,8 +11637,8 @@ ${clinicName}`;
                                               teeth: []
                                             };
                                           }
-                                          if (!groupMap[groupKey].teeth.some(t => t.index === toothNum)) {
-                                            groupMap[groupKey].teeth.push({ index: toothNum, fdi });
+                                          if (!groupMap[groupKey].teeth.some(t => t.index === canonicalIndex)) {
+                                            groupMap[groupKey].teeth.push({ index: canonicalIndex, fdi });
                                           }
                                         });
                                       });
@@ -18829,7 +18849,7 @@ ${clinicName}`;
 
               {consultSelectedTooth !== null && (
                 <div className="p-3 border rounded-xl bg-slate-50/50 space-y-2">
-                  <span className="font-bold text-[10px] block">Override Tooth #{consultSelectedTooth} status:</span>
+                  <span className="font-bold text-[10px] block">Override Tooth #{ALL_TEETH.find(t => t.index === consultSelectedTooth)?.fdi || consultSelectedTooth} status:</span>
                   <select
                     className="w-full h-8 border rounded-lg bg-white px-2 focus:outline-none text-[11px]"
                     value={consultToothStatus}
