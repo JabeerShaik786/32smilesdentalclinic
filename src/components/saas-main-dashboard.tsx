@@ -253,6 +253,7 @@ interface Patient {
 interface Appointment {
   id: string;
   patientId: string;
+  patientUuid?: string;
   patientName: string;
   doctor: string;
   treatment: string;
@@ -354,6 +355,7 @@ interface TreatmentItem {
   patient: string;
   doctor: string;
   stage: "In Progress" | "Completed" | "Planned";
+  dbStatus?: string;
   notes: string;
   nextVisit: string;
   prescription: string;
@@ -364,6 +366,7 @@ interface TreatmentItem {
   createdAt?: string;
   memberIds?: string[];
   cost?: number;
+  hasCost?: boolean;
   diagnosis?: string;
   date?: string;
   completionDate?: string;
@@ -983,6 +986,21 @@ export function groupTreatmentsForDisplay(rawTreatments: TreatmentItem[]): Treat
   });
 }
 
+function matchesAppointmentToPatient(a: Appointment, pat: Patient): boolean {
+  if (pat.uuid && a.patientUuid && a.patientUuid === pat.uuid) return true;
+  if (a.patientId && a.patientId !== "Unknown ID") {
+    return a.patientId === pat.id || Boolean(pat.uuid && a.patientId === pat.uuid);
+  }
+  return Boolean(a.patientName && pat.name && a.patientName.trim().toLowerCase() === pat.name.trim().toLowerCase());
+}
+
+function matchesTreatmentToPatient(t: TreatmentItem, pat: Patient): boolean {
+  if (t.patientId) {
+    return Boolean(pat.uuid && t.patientId === pat.uuid) || t.patientId === pat.id;
+  }
+  return Boolean(t.patient && pat.name && t.patient.trim().toLowerCase() === pat.name.trim().toLowerCase());
+}
+
 export function getPatientLastCompletedVisit(
   pat: Patient,
   appts: Appointment[],
@@ -990,23 +1008,33 @@ export function getPatientLastCompletedVisit(
 ): string {
   const candidates: Date[] = [];
 
-  appts.forEach(a => {
-    const matchesPatient =
-      (a.patientId && a.patientId === pat.id) ||
-      (a.patientName && pat.name && a.patientName.trim().toLowerCase() === pat.name.trim().toLowerCase());
-    if (matchesPatient && a.status === "Completed" && a.date) {
+  const patAppts = appts.filter(a => matchesAppointmentToPatient(a, pat));
+  patAppts.forEach(a => {
+    const normStatus = (a.status || "").trim().toLowerCase();
+    if (normStatus === "completed" && a.date) {
       const parsed = parseToDate(a.date);
       if (parsed) candidates.push(parsed);
     }
   });
 
-  rawTreatments.forEach(t => {
-    const matchesPatient =
-      (t.patientId && pat.uuid && t.patientId === pat.uuid) ||
-      (t.patientId && t.patientId === pat.id) ||
-      (t.patient && pat.name && t.patient.trim().toLowerCase() === pat.name.trim().toLowerCase());
-    if (matchesPatient && t.stage === "Completed") {
-      const d = parseToDate(t.completionDate || t.date || "");
+  const patTreatments = rawTreatments.filter(t => matchesTreatmentToPatient(t, pat));
+  patTreatments.forEach(t => {
+    const normStage = (t.stage || "").trim().toLowerCase();
+    const normDbStatus = (t.dbStatus || "").trim().toLowerCase();
+    if (normStage === "cancelled" || normDbStatus === "cancelled") return;
+
+    const phaseMeta = parseTreatmentPhaseMetadata(t.notes);
+    const hasCompletedPhases = Boolean(
+      phaseMeta.currentPhase &&
+      phaseMeta.currentPhase.trim().toLowerCase() !== "planned" &&
+      phaseMeta.currentPhase.trim().toLowerCase() !== "upcoming"
+    );
+
+    if (normStage === "completed") {
+      const d = parseToDate(t.completionDate || phaseMeta.completedDate || t.date || t.completedAt || t.createdAt || "");
+      if (d) candidates.push(d);
+    } else if (normStage === "in progress" || hasCompletedPhases) {
+      const d = parseToDate(t.completionDate || phaseMeta.completedDate || t.date || t.createdAt || "");
       if (d) candidates.push(d);
     }
   });
@@ -1016,20 +1044,175 @@ export function getPatientLastCompletedVisit(
     return latest.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
   }
 
-  // Fallback for legacy records that predate appointment/treatment completion tracking
+  // Only consider legacy patients.visit if the patient has no appointment/treatment records at all
+  // (prevents upcoming/cancelled appointments or walk-in registration dates from masquerading as a visit).
+  const hasAnyApptOrTreatment = patAppts.length > 0 || patTreatments.length > 0;
   const hasClinicalHistory =
     (Array.isArray(pat.prescriptions) && pat.prescriptions.length > 0) ||
     (Array.isArray(pat.notes) && pat.notes.length > 0) ||
     (pat.dentalChart && Object.keys(pat.dentalChart).length > 0);
-  if (hasClinicalHistory && pat.visit && pat.visit.trim() && pat.visit.trim() !== "—" && pat.visit.trim() !== "-") {
+  if (!hasAnyApptOrTreatment && hasClinicalHistory && pat.visit && pat.visit.trim() && pat.visit.trim() !== "—" && pat.visit.trim() !== "-") {
     const parsedVisit = parseToDate(pat.visit);
+    const parsedCreated = pat.createdAt ? parseToDate(pat.createdAt.split("T")[0]) : null;
     if (parsedVisit) {
-      return parsedVisit.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      const sameDayAsCreation = parsedCreated && parsedVisit.toDateString() === parsedCreated.toDateString();
+      if (!sameDayAsCreation) {
+        return parsedVisit.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      }
     }
-    return pat.visit.trim();
   }
 
   return "No visits yet";
+}
+
+export function buildCaseSheetCostEstimate(
+  patientItem: Patient,
+  allTreatments: TreatmentItem[],
+  allInvoices: InvoiceItem[],
+  configuredConsultationFee: number | null = null
+): {
+  costItems: Array<{ sNo: number; treatment: string; cost: number | string }>;
+  totalEstimate: string;
+} {
+  const patientTreatments = allTreatments.filter(t => {
+    const normStage = (t.stage || "").trim().toLowerCase();
+    const normStatus = (t.dbStatus || "").trim().toLowerCase();
+    return matchesTreatmentToPatient(t, patientItem) && normStage !== "cancelled" && normStatus !== "cancelled";
+  });
+
+  const patientInvoices = allInvoices.filter(inv => {
+    const normStatus = (inv.status || "").trim().toLowerCase();
+    if (normStatus === "cancelled") return false;
+    if (inv.patientUuid && patientItem.uuid && inv.patientUuid === patientItem.uuid) return true;
+    return Boolean(inv.patientId && inv.patientId === patientItem.id);
+  });
+
+  // 1. Resolve Consultation Fee from patient's billing records -> patient consultation treatments -> DB clinic setting
+  let resolvedConsultationFee: number | null = null;
+  let zeroConsultationCandidate: number | null = null;
+
+  for (const inv of patientInvoices) {
+    const items = Array.isArray(inv.items) ? inv.items : [];
+    for (const item of items) {
+      const desc = String(item.description || "").trim().toLowerCase();
+      if (desc.includes("consultation")) {
+        const rawAmt = item.amount !== undefined && item.amount !== null
+          ? Number(item.amount)
+          : item.unitPrice !== undefined && item.unitPrice !== null
+          ? Number(item.unitPrice)
+          : NaN;
+        if (Number.isFinite(rawAmt)) {
+          if (rawAmt > 0) {
+            resolvedConsultationFee = rawAmt;
+            break;
+          } else if (zeroConsultationCandidate === null) {
+            zeroConsultationCandidate = rawAmt;
+          }
+        }
+      }
+    }
+    if (resolvedConsultationFee !== null) break;
+
+    if (items.length === 0 && (inv.treatment || "").trim().toLowerCase().includes("consultation")) {
+      const amt = Number(inv.total ?? inv.subtotal);
+      if (Number.isFinite(amt) && amt > 0) {
+        resolvedConsultationFee = amt;
+        break;
+      }
+    }
+  }
+
+  if (resolvedConsultationFee === null) {
+    for (const t of patientTreatments) {
+      const normName = (t.name || "").trim().toLowerCase();
+      if (normName.includes("consultation") && t.hasCost !== false && t.cost !== undefined && t.cost !== null) {
+        const val = Number(t.cost);
+        if (Number.isFinite(val)) {
+          if (val > 0) {
+            resolvedConsultationFee = val;
+            break;
+          } else if (zeroConsultationCandidate === null && (normName === "consultation" || normName === "consultation fee")) {
+            zeroConsultationCandidate = val;
+          }
+        }
+      }
+    }
+  }
+
+  if (resolvedConsultationFee === null && configuredConsultationFee !== null && Number.isFinite(configuredConsultationFee)) {
+    resolvedConsultationFee = configuredConsultationFee;
+  }
+
+  // Only treat an explicit 0 consultation invoice/fee row as ₹0 if explicitly non-placeholder
+  void zeroConsultationCandidate;
+
+  // 2. Collect patient's Planned treatments (excluding standalone Consultation rows to avoid duplicating Row 1)
+  const plannedOnly = patientTreatments.filter(t => (t.stage || "").trim().toLowerCase() === "planned");
+  const groupedPlanned = groupTreatmentsForDisplay(plannedOnly);
+
+  const seenKeys = new Set<string>();
+  const plannedRows: Array<{ treatment: string; cost: number | string }> = [];
+
+  groupedPlanned.forEach(tr => {
+    const rawTitle = (tr.name || "").trim();
+    const normTitle = rawTitle.toLowerCase();
+    if (!rawTitle) return;
+
+    // Avoid duplicating Consultation Fee in planned treatment rows
+    if (
+      normTitle === "consultation" ||
+      normTitle === "consultation fee" ||
+      normTitle === "consultation & assessment" ||
+      (normTitle === "consultation & treatment plan" && (!tr.cost || Number(tr.cost) === 0))
+    ) {
+      return;
+    }
+
+    const teethList = getTreatmentTeethList(tr);
+    let displayTitle = rawTitle;
+    if (teethList.length > 0 && !rawTitle.includes("#")) {
+      const teethLabel = teethList.length === 1
+        ? `Tooth #${teethList[0]}`
+        : `Teeth ${teethList.map(n => `#${n}`).join(", ")}`;
+      displayTitle = `${rawTitle} (${teethLabel})`;
+    }
+
+    const dedupKey = `${normTitle}__${teethList.join(",")}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
+
+    const hasValidPrice = tr.hasCost !== false && tr.cost !== undefined && tr.cost !== null && Number.isFinite(Number(tr.cost)) && Number(tr.cost) > 0;
+    plannedRows.push({
+      treatment: displayTitle,
+      cost: hasValidPrice ? Number(tr.cost) : "-",
+    });
+  });
+
+  // 3. Consultation Fee must ALWAYS appear as Row 1
+  const allRows: Array<{ sNo: number; treatment: string; cost: number | string }> = [
+    {
+      sNo: 1,
+      treatment: "Consultation Fee",
+      cost: resolvedConsultationFee !== null && resolvedConsultationFee > 0 ? resolvedConsultationFee : "-",
+    },
+    ...plannedRows.map((row, idx) => ({
+      sNo: idx + 2,
+      treatment: row.treatment,
+      cost: row.cost,
+    })),
+  ];
+
+  const numericTotal = allRows.reduce((sum, item) => {
+    return typeof item.cost === "number" && Number.isFinite(item.cost) ? sum + item.cost : sum;
+  }, 0);
+  const hasAnyNumeric = allRows.some(item => typeof item.cost === "number" && Number.isFinite(item.cost));
+
+  return {
+    costItems: allRows,
+    totalEstimate: hasAnyNumeric
+      ? numericTotal.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : "-",
+  };
 }
 
 export function getTreatmentPhaseNames(treatmentName: string): string[] {
@@ -1677,25 +1860,47 @@ export function formatWhatsAppRecipientNumber(phoneStr: string): string {
 
 export function parseToDate(dateStr: string): Date | null {
   if (!dateStr) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    const [y, m, d] = dateStr.split("-").map(Number);
-    return new Date(y, m - 1, d);
+  const trimmed = dateStr.trim();
+  if (!trimmed || trimmed === "—" || trimmed === "-") return null;
+
+  // YYYY-MM-DD (or YYYY-MM-DDTHH:mm:ss...)
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (ymdMatch) {
+    const [, y, m, d] = ymdMatch.map(Number);
+    const dt = new Date(y, m - 1, d);
+    return isNaN(dt.getTime()) ? null : dt;
   }
-  const parts = dateStr.split(" ");
-  if (parts.length === 3) {
-    const day = parseInt(parts[0], 10);
-    const monthStr = parts[1].substring(0, 3);
-    const year = parseInt(parts[2], 10);
-    const months: Record<string, number> = {
-      Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
-      Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11
-    };
-    const month = months[monthStr] ?? 0;
-    if (!isNaN(day) && !isNaN(year)) {
-      return new Date(year, month, day);
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmyMatch = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10);
+    const year = parseInt(dmyMatch[3], 10);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const dt = new Date(year, month - 1, day);
+      return isNaN(dt.getTime()) ? null : dt;
     }
   }
-  const d = new Date(dateStr);
+
+  // DD Mon YYYY (e.g. "02 Dec 2026")
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 3) {
+    const day = parseInt(parts[0], 10);
+    const monthStr = parts[1].substring(0, 3).toLowerCase();
+    const year = parseInt(parts[2], 10);
+    const months: Record<string, number> = {
+      jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+      jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+    };
+    const month = months[monthStr];
+    if (month !== undefined && !isNaN(day) && !isNaN(year)) {
+      const dt = new Date(year, month, day);
+      return isNaN(dt.getTime()) ? null : dt;
+    }
+  }
+
+  const d = new Date(trimmed);
   return isNaN(d.getTime()) ? null : d;
 }
 
@@ -1976,8 +2181,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       showToast("Error loading appointments from database.", "error");
     } else if (dbAppointments) {
       const mappedAppointments: Appointment[] = dbAppointments.map((a: any) => {
-        // Resolve patient details
-        const patRecord = dbPatients?.find((p: any) => p.id === a.patient_id);
+        // Resolve patient details (supporting UUID or string patient_id)
+        const patRecord = dbPatients?.find((p: any) => p.id === a.patient_id || p.patient_id === a.patient_id);
         const localPatientId = patRecord ? patRecord.patient_id : "Unknown ID";
         const localPatientName = patRecord ? patRecord.name : "Unknown Name";
 
@@ -1988,11 +2193,12 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         return {
           id: a.id,
           patientId: localPatientId,
+          patientUuid: patRecord?.id || a.patient_id || undefined,
           patientName: localPatientName,
           doctor: localDoctorName,
           treatment: a.procedure_name || "Consultation",
           time: a.time_slot || "09:00 AM",
-          date: convertToUiDate(a.appointment_date || ""),
+          date: a.appointment_date ? convertToUiDate(a.appointment_date) : "",
           status: a.status as any || "Scheduled",
           notes: a.notes || "",
           token: a.queue_token || undefined,
@@ -2051,13 +2257,22 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         hasTreatmentGroupColsRef.current = true;
       }
       const mappedTr: TreatmentItem[] = dbTreatments.map((t: any) => {
-        const patRecord = dbPatients?.find((p: any) => p.id === t.patient_id);
+        const patRecord = dbPatients?.find((p: any) => p.id === t.patient_id || p.patient_id === t.patient_id);
         const docRecord = dbDoctors?.find((d: any) => d.id === t.doctor_id);
+        const rawStageLower = String(t.stage || "").trim().toLowerCase();
+        const normalizedStage: TreatmentItem["stage"] =
+          rawStageLower === "completed" ? "Completed"
+          : rawStageLower === "in progress" ? "In Progress"
+          : "Planned";
+        const resolvedDbStatus =
+          rawStageLower === "cancelled" || String(t.status || "").trim().toLowerCase() === "cancelled"
+            ? "Cancelled"
+            : (t.status || undefined);
         const phaseMeta = parseTreatmentPhaseMetadata(t.notes);
         const rawCompletionDb = t.completion_date || phaseMeta.completedDate || (t.completed_at ? String(t.completed_at).slice(0, 10) : "");
         const resolvedCompletionUi = rawCompletionDb
           ? convertToUiDate(rawCompletionDb)
-          : (t.stage === "Completed" ? (t.treatment_date ? convertToUiDate(t.treatment_date) : (t.updated_at ? formatTimestampToKolkataUi(t.updated_at) : "")) : "");
+          : (normalizedStage === "Completed" ? (t.treatment_date ? convertToUiDate(t.treatment_date) : (t.updated_at ? formatTimestampToKolkataUi(t.updated_at) : "")) : "");
 
         const dbTeethArr: number[] = Array.isArray(t.teeth_numbers)
           ? t.teeth_numbers.map((n: any) => Number(n)).filter((n: number) => Number.isFinite(n))
@@ -2076,6 +2291,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           ...(t.tooth_number ? [Number(t.tooth_number)] : []),
         ]);
         const teethList = Array.from(mergedTeethSet).filter(n => Number.isFinite(n)).sort((a, b) => a - b);
+        const hasExplicitCost = t.cost !== null && t.cost !== undefined && String(t.cost).trim() !== "" && Number.isFinite(Number(t.cost));
 
         return {
           id: t.id,
@@ -2083,7 +2299,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           name: t.name || "Consultation",
           patient: patRecord ? patRecord.name : "",
           doctor: docRecord ? docRecord.name : "",
-          stage: (t.stage === "Completed" || t.stage === "In Progress") ? t.stage : "Planned",
+          stage: normalizedStage,
+          dbStatus: resolvedDbStatus,
           notes: t.notes || "",
           nextVisit: (t as any).next_visit ? convertToUiDate((t as any).next_visit) : "",
           prescription: "",
@@ -2092,7 +2309,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           toothDetails: dbToothDetails.length > 0 ? dbToothDetails : undefined,
           treatmentGroupId: t.treatment_group_id || phaseMeta.sessionId || undefined,
           createdAt: t.created_at || undefined,
-          cost: t.cost !== null && t.cost !== undefined ? Number(t.cost) : 0,
+          cost: hasExplicitCost ? Number(t.cost) : 0,
+          hasCost: hasExplicitCost,
           diagnosis: t.diagnosis || undefined,
           date: t.treatment_date ? convertToUiDate(t.treatment_date) : (t.created_at ? formatTimestampToKolkataUi(t.created_at) : undefined),
           completionDate: resolvedCompletionUi || undefined,
@@ -2149,6 +2367,10 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         }
         if (!hasReceptionistAccount && dbSettings.receptionist_name) {
           setReceptionistUser(dbSettings.receptionist_name);
+        }
+        const cfgFee = (dbSettings as any).consultation_fee ?? (dbSettings as any).default_consultation_fee;
+        if (cfgFee !== undefined && cfgFee !== null && Number.isFinite(Number(cfgFee))) {
+          setClinicConsultationFee(Number(cfgFee));
         }
         try {
           localStorage.setItem("clinic_settings", JSON.stringify({
@@ -4049,6 +4271,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [clinicName, setClinicName] = useState("32 Smiles Dental Clinic");
   const [receptionistUser, setReceptionistUser] = useState("Anjali");
   const [clinicAddress, setClinicAddress] = useState("32 Smiles Dental Clinic, Main Road");
+  const [clinicConsultationFee, setClinicConsultationFee] = useState<number | null>(null);
   const [settingsRecordId, setSettingsRecordId] = useState<string | null>(null);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isReceptionistAccountIdentity, setIsReceptionistAccountIdentity] = useState(false);
@@ -5374,17 +5597,12 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       const patientItem = patients.find(p => p.id === selectedPatientId);
       if (!patientItem) return;
 
-      const plannedTreatmentsForSheet = treatments
-        .filter(t => {
-          const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                               t.patient === patientItem.name;
-          return isCurrentPat && t.stage === "Planned" && (t.cost !== undefined && t.cost !== null);
-        })
-        .map((t, idx) => ({
-          sNo: idx + 1,
-          treatment: t.name || "",
-          cost: t.cost || 0,
-        }));
+      const { costItems: estimateCostItems, totalEstimate: estimateTotal } = buildCaseSheetCostEstimate(
+        patientItem,
+        treatments,
+        invoices,
+        clinicConsultationFee
+      );
 
       setIsGeneratingCaseSheetPdf(true);
       try {
@@ -5399,7 +5617,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
           visitDate: patientItem.visit || patientItem.firstVisit,
           doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-          costItems: plannedTreatmentsForSheet,
+          costItems: estimateCostItems,
+          totalEstimate: estimateTotal,
         });
         if (!isCancelled) {
           setCaseSheetBlobUrl(prev => {
@@ -5430,6 +5649,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     editTreatmentAdvised,
     patients,
     treatments,
+    invoices,
+    clinicConsultationFee,
   ]);
 
   // 2. Prescription live overlay generator
@@ -5594,17 +5815,12 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    const plannedTreatmentsForSheet = treatments
-      .filter(t => {
-        const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                             t.patient === patientItem.name;
-        return isCurrentPat && t.stage === "Planned" && (t.cost !== undefined && t.cost !== null);
-      })
-      .map((t, idx) => ({
-        sNo: idx + 1,
-        treatment: t.name || "",
-        cost: t.cost || 0,
-      }));
+    const { costItems: estimateCostItems, totalEstimate: estimateTotal } = buildCaseSheetCostEstimate(
+      patientItem,
+      treatments,
+      invoices,
+      clinicConsultationFee
+    );
 
     try {
       await printCaseSheetPdf({
@@ -5618,7 +5834,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
         visitDate: patientItem.visit || patientItem.firstVisit,
         doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-        costItems: plannedTreatmentsForSheet,
+        costItems: estimateCostItems,
+        totalEstimate: estimateTotal,
       });
       showToast("Sent Case Sheet to printer.", "success");
     } catch (err) {
@@ -5634,17 +5851,12 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    const plannedTreatmentsForSheet = treatments
-      .filter(t => {
-        const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                             t.patient === patientItem.name;
-        return isCurrentPat && t.stage === "Planned" && (t.cost !== undefined && t.cost !== null);
-      })
-      .map((t, idx) => ({
-        sNo: idx + 1,
-        treatment: t.name || "",
-        cost: t.cost || 0,
-      }));
+    const { costItems: estimateCostItems, totalEstimate: estimateTotal } = buildCaseSheetCostEstimate(
+      patientItem,
+      treatments,
+      invoices,
+      clinicConsultationFee
+    );
 
     try {
       await generateAndDownloadCaseSheetPdf({
@@ -5658,7 +5870,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
         visitDate: patientItem.visit || patientItem.firstVisit,
         doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-        costItems: plannedTreatmentsForSheet,
+        costItems: estimateCostItems,
+        totalEstimate: estimateTotal,
       });
       showToast("Case Sheet PDF downloaded successfully.", "success");
     } catch (err) {

@@ -402,11 +402,14 @@ export async function generateCaseSheetPdfBytes(
     finalCostItems.slice(0, costRowStarts.length).forEach((item, idx) => {
       const rowBaselineY = costRowStarts[idx] + 11.2;
       const sNoStr = String(item.sNo || idx + 1);
-      const costStr = typeof item.cost === "number"
-        ? item.cost.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-        : String(item.cost);
+      const isNumericCost = typeof item.cost === "number" && Number.isFinite(item.cost);
+      const costStr = isNumericCost
+        ? (item.cost as number).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+        : String(item.cost ?? "-");
 
-      const numVal = typeof item.cost === "number" ? item.cost : parseFloat(costStr.replace(/[^0-9.]/g, "")) || 0;
+      const numVal = isNumericCost
+        ? (item.cost as number)
+        : (costStr.trim() === "-" ? 0 : parseFloat(costStr.replace(/[^0-9.]/g, "")) || 0);
       computedTotal += numVal;
 
       // S.No. (x=36.0..89.7, center 62.8)
@@ -424,7 +427,10 @@ export async function generateCaseSheetPdfBytes(
     });
 
     // Total Cost Row (y=302.2..317.5, Cost col x=309.6..401.9)
-    if (totalEstimate || computedTotal > 0) {
+    const hasNumericCostItem = finalCostItems.some(
+      (item) => typeof item.cost === "number" && Number.isFinite(item.cost)
+    );
+    if (totalEstimate || hasNumericCostItem) {
       const totalCostStr = totalEstimate
         ? (typeof totalEstimate === "number" ? totalEstimate.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(totalEstimate))
         : computedTotal.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
