@@ -353,7 +353,7 @@ export async function generatePrescriptionPdfBytes(
     for (let idx = 0; idx < validMedicines.length; idx++) {
       const med = validMedicines[idx];
       const fullMedName = [med.name.trim(), med.strength?.trim()].filter(Boolean).join(" ");
-      const composition = (med.composition || getFormulationForMedicine(med.name) || "").trim();
+      const composition = (med.composition !== undefined ? med.composition : (getFormulationForMedicine(med.name) || "")).trim();
       const { frequency, mealTiming } = resolveDosageAndMealTiming(med.dosage, parseDosageFn);
       const durationStr = med.duration?.trim() || "-";
       const instructionsStr = med.instructions?.trim() || "-";

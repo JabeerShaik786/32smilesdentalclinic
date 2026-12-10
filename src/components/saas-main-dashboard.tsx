@@ -142,6 +142,7 @@ export interface MedicineItem {
   category?: string;
   dosage_form?: string;
   stock_unit: string;
+  composition?: string;
   formulation?: string;
   description?: string;
   opening_stock: number | null;
@@ -1578,6 +1579,7 @@ const DEFAULT_MOCK_MEDICINES: MedicineItem[] = INITIAL_MEDICINES_CATALOGUE.map((
   category: item.category,
   dosage_form: item.dosage_form,
   stock_unit: item.stock_unit,
+  composition: item.formulation,
   formulation: item.formulation,
   opening_stock: null,
   available_quantity: null,
@@ -1585,6 +1587,34 @@ const DEFAULT_MOCK_MEDICINES: MedicineItem[] = INITIAL_MEDICINES_CATALOGUE.map((
   is_active: true,
   is_configured: false,
 }));
+
+const MEDICINE_META_FALLBACK_KEY = "32smiles_medicine_metadata";
+
+function readMedicineMetaFallback(): Record<string, { composition?: string; category?: string; dosage_form?: string }> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(MEDICINE_META_FALLBACK_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMedicineMetaFallback(
+  name: string,
+  meta: { composition?: string; category?: string; dosage_form?: string },
+  previousName?: string
+) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readMedicineMetaFallback();
+    if (previousName && previousName.trim().toLowerCase() !== name.trim().toLowerCase()) {
+      delete map[previousName.trim().toLowerCase()];
+    }
+    map[name.trim().toLowerCase()] = meta;
+    localStorage.setItem(MEDICINE_META_FALLBACK_KEY, JSON.stringify(map));
+  } catch {}
+}
 
 export function getMedicineStockStatus(med: MedicineItem): "not_configured" | "out_of_stock" | "low_stock" | "in_stock" {
   if (!med.is_configured || med.available_quantity === null || med.available_quantity === undefined) {
@@ -2149,34 +2179,69 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         .order("name", { ascending: true });
 
       if (!medErr && dbMeds) {
+        const metaFallbackMap = readMedicineMetaFallback();
         const sanitizedDbMeds: MedicineItem[] = dbMeds
           .filter((m: any) => !isOldMockMedicine(m.name) && m.is_active !== false && !storedDeleted.has(m.name.toLowerCase()))
-          .map((m: any) => ({
-            id: m.id,
-            name: m.name,
-            category: m.category || getCategoryForMedicine(m.name),
-            dosage_form: m.dosage_form || (INITIAL_MEDICINES_CATALOGUE.find(c => c.name.toLowerCase() === m.name.toLowerCase())?.dosage_form || "Tablet"),
-            stock_unit: m.stock_unit || "tablets",
-            formulation: m.formulation || getFormulationForMedicine(m.name),
-            opening_stock: m.opening_stock !== null ? Number(m.opening_stock) : null,
-            available_quantity: m.available_quantity !== null ? Number(m.available_quantity) : null,
-            low_stock_threshold: Number(m.low_stock_threshold || 5),
-            is_active: m.is_active ?? true,
-            is_configured: m.is_configured ?? false,
-            created_at: m.created_at,
-            updated_at: m.updated_at
-          }));
+          .map((m: any) => {
+            const fbMeta = metaFallbackMap[m.name.trim().toLowerCase()];
+            const resolvedComp = m.composition !== undefined && m.composition !== null
+              ? m.composition
+              : (m.formulation ?? m.description ?? fbMeta?.composition ?? getFormulationForMedicine(m.name) ?? "");
+            return {
+              id: m.id,
+              name: m.name,
+              category: m.category || fbMeta?.category || getCategoryForMedicine(m.name),
+              dosage_form: m.dosage_form || fbMeta?.dosage_form || (INITIAL_MEDICINES_CATALOGUE.find(c => c.name.toLowerCase() === m.name.toLowerCase())?.dosage_form || "Tablet"),
+              stock_unit: m.stock_unit || "tablets",
+              composition: resolvedComp,
+              formulation: resolvedComp,
+              opening_stock: m.opening_stock !== null ? Number(m.opening_stock) : null,
+              available_quantity: m.available_quantity !== null ? Number(m.available_quantity) : null,
+              low_stock_threshold: Number(m.low_stock_threshold || 5),
+              is_active: m.is_active ?? true,
+              is_configured: m.is_configured ?? false,
+              created_at: m.created_at,
+              updated_at: m.updated_at
+            };
+          });
 
         // Merge initial 12 catalogue entries so none are missing if DB is unseeded or partially seeded
         const dbNamesLower = new Set(sanitizedDbMeds.map(m => m.name.toLowerCase()));
-        const missingInitial = DEFAULT_MOCK_MEDICINES.filter(
-          initMed => !dbNamesLower.has(initMed.name.toLowerCase()) && !storedDeleted.has(initMed.name.toLowerCase())
-        );
+        const missingInitial = DEFAULT_MOCK_MEDICINES
+          .filter(initMed => !dbNamesLower.has(initMed.name.toLowerCase()) && !storedDeleted.has(initMed.name.toLowerCase()))
+          .map(initMed => {
+            const fbMeta = metaFallbackMap[initMed.name.trim().toLowerCase()];
+            if (!fbMeta) return initMed;
+            const resolvedComp = fbMeta.composition !== undefined ? fbMeta.composition : (initMed.composition || "");
+            return {
+              ...initMed,
+              category: fbMeta.category || initMed.category,
+              dosage_form: fbMeta.dosage_form || initMed.dosage_form,
+              composition: resolvedComp,
+              formulation: resolvedComp,
+            };
+          });
 
         setMedicines([...sanitizedDbMeds, ...missingInitial]);
       } else {
         // Fallback to initial 12 medicines if DB unreachable or empty
-        setMedicines(DEFAULT_MOCK_MEDICINES.filter(m => !storedDeleted.has(m.name.toLowerCase())));
+        const metaFallbackMap = readMedicineMetaFallback();
+        setMedicines(
+          DEFAULT_MOCK_MEDICINES
+            .filter(m => !storedDeleted.has(m.name.toLowerCase()))
+            .map(m => {
+              const fbMeta = metaFallbackMap[m.name.trim().toLowerCase()];
+              if (!fbMeta) return m;
+              const resolvedComp = fbMeta.composition !== undefined ? fbMeta.composition : (m.composition || "");
+              return {
+                ...m,
+                category: fbMeta.category || m.category,
+                dosage_form: fbMeta.dosage_form || m.dosage_form,
+                composition: resolvedComp,
+                formulation: resolvedComp,
+              };
+            })
+        );
       }
 
       const { data: dbTx, error: txErr } = await supabase
@@ -2439,6 +2504,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const [deleteMedicineConfirm, setDeleteMedicineConfirm] = useState<MedicineItem | null>(null);
   const [isDeletingMedicine, setIsDeletingMedicine] = useState(false);
   const [medFormName, setMedFormName] = useState("");
+  const [medFormComposition, setMedFormComposition] = useState("");
   const [medFormCategory, setMedFormCategory] = useState<string>("Tablets / Capsules");
   const [medFormDosageForm, setMedFormDosageForm] = useState<string>("Tablet");
   const [medFormUnit, setMedFormUnit] = useState("tablets");
@@ -5098,7 +5164,10 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
     const norm = medName.trim().toLowerCase();
     if (!norm) return "";
     const matched = medicines.find(m => m.name.trim().toLowerCase() === norm);
-    return (matched?.formulation || matched?.description || getFormulationForMedicine(medName) || "").trim();
+    if (matched) {
+      return (matched.composition ?? matched.formulation ?? matched.description ?? "").trim();
+    }
+    return (getFormulationForMedicine(medName) || "").trim();
   };
 
   const buildPrescriptionPdfMedicines = (
@@ -6191,6 +6260,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const handleOpenAddMedicine = () => {
     setEditingMedicine(null);
     setMedFormName("");
+    setMedFormComposition("");
     setMedFormCategory("Tablets / Capsules");
     setMedFormDosageForm("Tablet");
     setMedFormUnit("tablets");
@@ -6201,6 +6271,7 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
   const handleOpenEditMedicine = (med: MedicineItem) => {
     setEditingMedicine(med);
     setMedFormName(med.name);
+    setMedFormComposition(med.composition ?? med.formulation ?? med.description ?? "");
     setMedFormCategory(med.category || getCategoryForMedicine(med.name));
     setMedFormDosageForm(med.dosage_form || "Tablet");
     setMedFormUnit(med.stock_unit || "tablets");
@@ -6215,30 +6286,108 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
     const cleanName = medFormName.trim();
+    const cleanComposition = medFormComposition.trim();
     if (!cleanName) {
       showToast("Medicine name is required.", "error");
       return;
     }
 
-    if (editingMedicine) {
-      const { error } = await supabase
-        .from("medicines")
-        .update({
-          name: cleanName,
-          category: medFormCategory,
-          dosage_form: medFormDosageForm,
-          stock_unit: medFormUnit || "tablets",
-          is_active: medFormIsActive,
-        })
-        .eq("id", editingMedicine.id);
+    const isMissingColumnError = (err: any) =>
+      err && (err.code === "42703" || err.code === "PGRST204" || /column .* does not exist/i.test(err.message || ""));
 
-      if (error) {
-        console.error("Failed to update medicine in database:", error.message);
+    if (editingMedicine) {
+      const duplicate = medicines.find(
+        m => m.id !== editingMedicine.id && m.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      if (duplicate) {
+        showToast(`A medicine named "${cleanName}" already exists in catalogue.`, "error");
+        return;
+      }
+
+      const fullPayload = {
+        name: cleanName,
+        category: medFormCategory,
+        dosage_form: medFormDosageForm,
+        composition: cleanComposition || null,
+        stock_unit: medFormUnit || "tablets",
+        is_active: medFormIsActive,
+      };
+      const basePayload = {
+        name: cleanName,
+        stock_unit: medFormUnit || "tablets",
+        is_active: medFormIsActive,
+      };
+
+      let savedId = editingMedicine.id;
+      const isSyntheticId = editingMedicine.id.startsWith("med-");
+      let usedMetadataFallback = false;
+
+      if (isSyntheticId) {
+        // Canonical fallback item may already exist in DB by name, or need inserting
+        const { data: existingRow } = await supabase
+          .from("medicines")
+          .select("id")
+          .ilike("name", editingMedicine.name)
+          .maybeSingle();
+
+        if (existingRow?.id) {
+          savedId = existingRow.id;
+          let { error } = await supabase.from("medicines").update(fullPayload).eq("id", existingRow.id);
+          if (isMissingColumnError(error)) {
+            usedMetadataFallback = true;
+            ({ error } = await supabase.from("medicines").update(basePayload).eq("id", existingRow.id));
+          }
+          if (error) console.error("Failed to update medicine in database:", error.message);
+        } else {
+          let { data: insertedRow, error } = await supabase
+            .from("medicines")
+            .insert({ ...fullPayload, low_stock_threshold: 5, is_configured: false })
+            .select()
+            .maybeSingle();
+          if (isMissingColumnError(error)) {
+            usedMetadataFallback = true;
+            ({ data: insertedRow, error } = await supabase
+              .from("medicines")
+              .insert({ ...basePayload, low_stock_threshold: 5, is_configured: false })
+              .select()
+              .maybeSingle());
+          }
+          if (insertedRow?.id) savedId = insertedRow.id;
+          if (error) console.error("Failed to persist medicine in database:", error.message);
+        }
+      } else {
+        let { error } = await supabase
+          .from("medicines")
+          .update(fullPayload)
+          .eq("id", editingMedicine.id);
+
+        if (isMissingColumnError(error)) {
+          usedMetadataFallback = true;
+          ({ error } = await supabase
+            .from("medicines")
+            .update(basePayload)
+            .eq("id", editingMedicine.id));
+        }
+
+        if (error) {
+          console.error("Failed to update medicine in database:", error.message);
+        }
+      }
+
+      if (usedMetadataFallback) {
+        writeMedicineMetaFallback(
+          cleanName,
+          { category: medFormCategory, dosage_form: medFormDosageForm, composition: cleanComposition },
+          editingMedicine.name
+        );
       }
 
       setMedicines(prev => prev.map(m => m.id === editingMedicine.id ? {
         ...m,
+        id: savedId,
         name: cleanName,
+        composition: cleanComposition,
+        formulation: cleanComposition,
         category: medFormCategory,
         dosage_form: medFormDosageForm,
         stock_unit: medFormUnit || "tablets",
@@ -6257,6 +6406,8 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       const newMedItem: MedicineItem = {
         id: newMedId,
         name: cleanName,
+        composition: cleanComposition,
+        formulation: cleanComposition,
         category: medFormCategory,
         dosage_form: medFormDosageForm,
         stock_unit: medFormUnit || "tablets",
@@ -6267,25 +6418,54 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         is_configured: false,
       };
 
-      const { data: dbIns, error } = await supabase
+      const fullInsertPayload = {
+        name: cleanName,
+        category: medFormCategory,
+        dosage_form: medFormDosageForm,
+        composition: cleanComposition || null,
+        stock_unit: medFormUnit || "tablets",
+        low_stock_threshold: 5,
+        is_active: medFormIsActive,
+        is_configured: false,
+      };
+      const baseInsertPayload = {
+        name: cleanName,
+        stock_unit: medFormUnit || "tablets",
+        low_stock_threshold: 5,
+        is_active: medFormIsActive,
+        is_configured: false,
+      };
+
+      let { data: dbIns, error } = await supabase
         .from("medicines")
-        .insert({
-          name: cleanName,
-          category: medFormCategory,
-          dosage_form: medFormDosageForm,
-          stock_unit: medFormUnit || "tablets",
-          low_stock_threshold: 5,
-          is_active: medFormIsActive,
-          is_configured: false,
-        })
+        .insert(fullInsertPayload)
         .select()
         .maybeSingle();
 
-      const createdMed = dbIns ? {
+      if (isMissingColumnError(error)) {
+        writeMedicineMetaFallback(cleanName, {
+          category: medFormCategory,
+          dosage_form: medFormDosageForm,
+          composition: cleanComposition,
+        });
+        ({ data: dbIns, error } = await supabase
+          .from("medicines")
+          .insert(baseInsertPayload)
+          .select()
+          .maybeSingle());
+      }
+
+      if (error) {
+        console.error("Failed to insert medicine in database:", error.message);
+      }
+
+      const createdMed: MedicineItem = dbIns ? {
         id: dbIns.id,
         name: dbIns.name,
         category: dbIns.category || medFormCategory,
         dosage_form: dbIns.dosage_form || medFormDosageForm,
+        composition: dbIns.composition ?? cleanComposition,
+        formulation: dbIns.composition ?? cleanComposition,
         stock_unit: dbIns.stock_unit || medFormUnit || "tablets",
         opening_stock: dbIns.opening_stock !== null ? Number(dbIns.opening_stock) : null,
         available_quantity: dbIns.available_quantity !== null ? Number(dbIns.available_quantity) : null,
@@ -12940,7 +13120,7 @@ ${clinicName}`;
                                   copy[idx].name = selectedVal;
                                   const matched = matchedOption || medicines.find(m => m.name.toLowerCase() === selectedVal.toLowerCase());
                                   if (matched) {
-                                    copy[idx].composition = (matched.formulation || matched.description || getFormulationForMedicine(matched.name) || "").trim();
+                                    copy[idx].composition = (matched.composition ?? matched.formulation ?? matched.description ?? "").trim();
                                     (copy[idx] as any).medicine_id = matched.id;
                                     (copy[idx] as any).stock_unit = matched.stock_unit;
                                     (copy[idx] as any).dispensing_quantity = 10;
@@ -17925,6 +18105,8 @@ ${clinicName}`;
                         const filtered = medicines.filter(m => {
                           const query = stockSearchQuery.toLowerCase();
                           const matchesSearch = m.name.toLowerCase().includes(query) ||
+                            (m.composition && m.composition.toLowerCase().includes(query)) ||
+                            (m.formulation && m.formulation.toLowerCase().includes(query)) ||
                             (m.category && m.category.toLowerCase().includes(query));
                           if (!matchesSearch) return false;
                           if (stockCategoryFilter) {
@@ -17953,9 +18135,9 @@ ${clinicName}`;
                                 <div className="font-bold text-slate-900 dark:text-white">
                                   {m.name}
                                 </div>
-                                {(m.formulation || m.description) && (
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-normal mt-0.5">
-                                    {m.formulation || m.description}
+                                {(m.composition || m.formulation || m.description) && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-normal mt-0.5 whitespace-pre-wrap">
+                                    {m.composition || m.formulation || m.description}
                                   </div>
                                 )}
                               </td>
@@ -21403,6 +21585,20 @@ ${clinicName}`;
                   value={medFormName}
                   onChange={(e) => setMedFormName(e.target.value)}
                   required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="medFormComposition" className="text-slate-700 dark:text-slate-300">
+                  Medicine Composition
+                </Label>
+                <textarea
+                  id="medFormComposition"
+                  rows={2}
+                  placeholder="e.g., Amoxicillin 500 mg + Potassium Clavulanate 125 mg"
+                  value={medFormComposition}
+                  onChange={(e) => setMedFormComposition(e.target.value)}
+                  className="flex min-h-[60px] w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-955 px-3 py-2 text-xs text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
                 />
               </div>
 
