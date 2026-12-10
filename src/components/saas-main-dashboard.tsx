@@ -5374,24 +5374,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       const patientItem = patients.find(p => p.id === selectedPatientId);
       if (!patientItem) return;
 
-      const completedTreatmentsForSheet = treatments
-        .filter(t => {
-          const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                               t.patient === patientItem.name;
-          return isCurrentPat && t.stage === "Completed";
-        })
-        .sort((a, b) => {
-          const dA = a.date ? new Date(a.date).getTime() : 0;
-          const dB = b.date ? new Date(b.date).getTime() : 0;
-          return dA - dB;
-        })
-        .map(t => ({
-          date: t.date || "",
-          treatmentDone: t.name || "",
-          remarks: t.notes || "",
-          stage: t.stage,
-        }));
-
       const plannedTreatmentsForSheet = treatments
         .filter(t => {
           const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
@@ -5417,7 +5399,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
           treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
           visitDate: patientItem.visit || patientItem.firstVisit,
           doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-          completedTreatments: completedTreatmentsForSheet,
           costItems: plannedTreatmentsForSheet,
         });
         if (!isCancelled) {
@@ -5613,24 +5594,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       return;
     }
 
-    const completedTreatmentsForSheet = treatments
-      .filter(t => {
-        const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                             t.patient === patientItem.name;
-        return isCurrentPat && t.stage === "Completed";
-      })
-      .sort((a, b) => {
-        const dA = a.date ? new Date(a.date).getTime() : 0;
-        const dB = b.date ? new Date(b.date).getTime() : 0;
-        return dA - dB;
-      })
-      .map(t => ({
-        date: t.date || "",
-        treatmentDone: t.name || "",
-        remarks: t.notes || "",
-        stage: t.stage,
-      }));
-
     const plannedTreatmentsForSheet = treatments
       .filter(t => {
         const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
@@ -5655,7 +5618,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
         visitDate: patientItem.visit || patientItem.firstVisit,
         doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-        completedTreatments: completedTreatmentsForSheet,
         costItems: plannedTreatmentsForSheet,
       });
       showToast("Sent Case Sheet to printer.", "success");
@@ -5671,24 +5633,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
       showToast("Please select a patient before generating a Case Sheet PDF.", "error");
       return;
     }
-
-    const completedTreatmentsForSheet = treatments
-      .filter(t => {
-        const isCurrentPat = (t.patientId && (t.patientId === patientItem.id || t.patientId === patientItem.uuid)) ||
-                             t.patient === patientItem.name;
-        return isCurrentPat && t.stage === "Completed";
-      })
-      .sort((a, b) => {
-        const dA = a.date ? new Date(a.date).getTime() : 0;
-        const dB = b.date ? new Date(b.date).getTime() : 0;
-        return dA - dB;
-      })
-      .map(t => ({
-        date: t.date || "",
-        treatmentDone: t.name || "",
-        remarks: t.notes || "",
-        stage: t.stage,
-      }));
 
     const plannedTreatmentsForSheet = treatments
       .filter(t => {
@@ -5714,7 +5658,6 @@ export default function SaaSMainDashboard({ initialTab = "Dashboard" }: { initia
         treatmentAdvised: formatTreatmentAdvisedFromChart(patientItem.dentalChart) || editTreatmentAdvised,
         visitDate: patientItem.visit || patientItem.firstVisit,
         doctorName: patientItem.preferredDentist || patientItem.preferred_dentist || doctors[0]?.name || "",
-        completedTreatments: completedTreatmentsForSheet,
         costItems: plannedTreatmentsForSheet,
       });
       showToast("Case Sheet PDF downloaded successfully.", "success");

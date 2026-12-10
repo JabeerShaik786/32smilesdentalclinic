@@ -118,8 +118,6 @@ export async function generateCaseSheetPdfBytes(
     doctorName = "",
     costItems = [],
     totalEstimate = "",
-    treatmentRemarks = [],
-    completedTreatments = [],
   } = options;
 
   const templateBytes = await loadTemplateBytes("casesheet");
@@ -443,43 +441,7 @@ export async function generateCaseSheetPdfBytes(
       drawP2Text(patient.name.trim(), 287, 543, { font: helveticaBold, size: 8.5 });
     }
 
-    // 3. Treatment Done / Remarks Table (16 rows on Right Side: x=438.6..820.3)
-    const remarkRowStarts = [
-      65.2, 94.2, 123.4, 152.4, 181.6, 210.6, 239.8, 268.9,
-      298.0, 327.1, 356.2, 385.3, 412.3, 441.3, 470.5, 499.5
-    ];
-    const treatmentsToUse = completedTreatments || treatmentRemarks || [];
-    const validCompleted = treatmentsToUse.filter(t => !t.stage || t.stage.toLowerCase() === "completed");
-
-    validCompleted.slice(0, remarkRowStarts.length).forEach((v, idx) => {
-      const rowTop = remarkRowStarts[idx];
-      const dateStr = v.date || "";
-      const treatStr = v.treatmentDone || v.name || v.treatment || "";
-      const remStr = v.remarks || v.notes || "";
-
-      // Col 1: S. No (x=438.6..488.0)
-      const rowNumStr = String(idx + 1);
-      const rowNumW = helvetica.widthOfTextAtSize(rowNumStr, 7.5);
-      drawP2Text(rowNumStr, 463.3 - rowNumW / 2, rowTop + 17, { font: helvetica, size: 7.5 });
-
-      // Col 2: Treatment date (x=488.0..688.9) -> Date + Treatment Name
-      if (dateStr) {
-        drawP2Text(dateStr, 494, rowTop + 12.5, { font: helveticaBold, size: 7.5 });
-      }
-      if (treatStr) {
-        const treatY = dateStr ? rowTop + 23 : rowTop + 17;
-        const treatLine = wrapText(treatStr, helvetica, 7.5, 188)[0] || treatStr;
-        drawP2Text(treatLine, 494, treatY, { font: helvetica, size: 7.5 });
-      }
-
-      // Col 3: Remarks (x=688.9..820.3)
-      if (remStr) {
-        const remLines = wrapText(remStr, helvetica, 7.5, 120);
-        remLines.slice(0, 2).forEach((rLine, rIdx) => {
-          drawP2Text(rLine, 694, rowTop + 12.5 + rIdx * 10.5, { font: helvetica, size: 7.5 });
-        });
-      }
-    });
+    // 3. Treatment Done Table remains intentionally blank (headers, borders, and rows preserved as-is)
   }
 
   return await doc.save();
